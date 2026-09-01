@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::{SpacedStr, HEADER_HEIGHT};
 use crate::helpers;
 
-const WIDGET_HEIGHT: u16 = 6 + HEADER_HEIGHT;
+const WIDGET_HEIGHT: u16 = 7 + HEADER_HEIGHT;
 const HIGHLIGHT_DURATION: Duration = Duration::from_millis(500);
 const BIND_CLK: (&str, &str) = ("Clock", "Enter");
 const BIND_TOGGLE_AUTORUN: (&str, &str) = ("Toggle autorun", "CTRL+A");
@@ -18,6 +18,7 @@ const BIND_TOGGLE_ASM_STEP: (&str, &str) = ("Toggle asm step", "CTRL+W");
 const BIND_RESET: (&str, &str) = ("Reset", "CTRL+R");
 const BIND_EDGE_INT: (&str, &str) = ("Edge interrupt", "CTRL+E");
 const BIND_CONTINUE: (&str, &str) = ("Continue", "CTRL+L");
+const BIND_QUIT: (&str, &str) = ("Quit", "CTRL+D");
 
 /// Help Widget containing key binding information.
 ///
@@ -31,6 +32,7 @@ const BIND_CONTINUE: (&str, &str) = ("Continue", "CTRL+L");
 /// Reset                        CTRL+R
 /// Edge interrupt               CTRL+E
 /// Continue                     CTRL+L
+/// Quit                         CTRL+D
 /// ```
 pub struct KeybindingHelpWidget;
 
@@ -90,6 +92,11 @@ impl KeybindingHelpWidget {
         }
         spaced.render(area, buf)
     }
+    fn render_quit(area: Rect, buf: &mut Buffer) {
+        // Nothing to highlight: by the time a redraw could show it, the
+        // session is over.
+        SpacedStr::from(BIND_QUIT.0, BIND_QUIT.1).render(area, buf)
+    }
 }
 
 impl StatefulWidget for KeybindingHelpWidget {
@@ -117,6 +124,9 @@ impl StatefulWidget for KeybindingHelpWidget {
         area.y += 1;
         area.height -= 1;
         KeybindingHelpWidget::render_continue(area, buf, state);
+        area.y += 1;
+        area.height -= 1;
+        KeybindingHelpWidget::render_quit(area, buf);
     }
 }
 

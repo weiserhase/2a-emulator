@@ -50,6 +50,7 @@ pub const HEADER_HEIGHT: u16 = 1;
 /// Reset                        CTRL+R
 /// Edge interrupt               CTRL+E
 /// Continue                     CTRL+L
+/// Quit                         CTRL+D
 /// ━╸Commands╺━━━━━━━━━━━━━━━━━━━━━━━━
 /// load PATH          Load asm program
 /// set …             Change a settings

@@ -149,6 +149,7 @@ impl StatefulWidget for MainView {
 /// │                                       │Reset                        CTRL+R
 /// │                                       │Edge interrupt               CTRL+E
 /// │                                       │Continue                     CTRL+L
+/// │                                       │Quit                         CTRL+D
 /// │                                       │━╸Commands╺━━━━━━━━━━━━━━━━━━━━━━━━
 /// │                                       │load PATH          Load asm program
 /// │                                   ... │set …             Change a settings

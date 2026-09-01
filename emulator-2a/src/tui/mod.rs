@@ -178,7 +178,20 @@ impl Tui {
             trace!("{:?}", event);
             if event.modifiers == Mod::CONTROL {
                 match event.code {
-                    Char('c') => true,
+                    // Deliberately inert. The terminal is in raw mode, so this
+                    // arrives as an ordinary key event rather than as SIGINT,
+                    // and a mistyped Ctrl+C used to throw away a session that
+                    // was halfway through an experiment. Leaving is an explicit
+                    // `quit`, which is also the only way out documented in the
+                    // command help.
+                    Char('c') => {
+                        self.notification_state.current =
+                            Some("Press CTRL+D or type `quit` to leave the emulator.".to_string());
+                        false
+                    }
+                    // The conventional end-of-input key, and the only one that
+                    // leaves now that Ctrl+C does not.
+                    Char('d') => true,
                     Char('a') => {
                         self.machine.toggle_auto_run_mode();
                         false
