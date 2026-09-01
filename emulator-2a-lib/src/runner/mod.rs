@@ -1,15 +1,13 @@
 use derive_builder::Builder;
 use thiserror::Error;
 
-use std::{
-    marker::PhantomData,
-    time::{Duration, Instant},
-};
+use std::{marker::PhantomData, time::Duration};
 
 use crate::{
-    compiler::Translator,
-    machine::{Machine, MachineConfig, State},
+    compiler::{ByteCode, Translator},
+    machine::{Machine, MachineConfig, State, UioPin},
     parser::{AsmParser, ParserError},
+    testbench::{Program, TestCase},
 };
 
 #[derive(Debug, Builder, Clone, PartialEq)]
@@ -76,88 +74,87 @@ pub struct RunExpectations {
 }
 
 impl<'a> RunnerConfig<'a> {
-    /// Execute the runner.
+    /// The equivalent [`TestCase`] for this configuration.
     ///
-    /// This executes the runner and checks all verifications.
-    /// Drive the configured square waves onto UIO1..UIO3 for `cycle`.
-    fn drive_square_waves(&self, machine: &mut Machine, cycle: usize) {
+    /// The runner's stimuli are a subset of what a test case can express, so
+    /// the run loop itself lives in one place — see
+    /// [`testbench`](crate::testbench) — and this only translates.
+    fn as_test_case(&self, bytecode: ByteCode) -> TestCase {
+        let mut case = TestCase::new("runner")
+            .program(Program::bytecode(bytecode))
+            .machine_config(self.machine_config.clone())
+            .max_cycles(self.max_cycles);
+        // Interrupts before resets before waves, the order this has always had.
+        for cycle in &self.interrupts {
+            case = case.key_interrupt_at(*cycle);
+        }
+        for cycle in &self.resets {
+            case = case.cpu_reset_at(*cycle);
+        }
         for (index, half_period) in self.uio_squares.iter().enumerate() {
             let half_period = match half_period {
                 Some(half_period) if *half_period > 0 => *half_period,
                 _ => continue,
             };
-            // Start low so that the first edge a program sees is a rising one.
-            let level = (cycle / half_period) % 2 == 1;
-            match index {
-                0 => machine.set_universal_input_output1(level),
-                1 => machine.set_universal_input_output2(level),
-                2 => machine.set_universal_input_output3(level),
-                _ => unreachable!("there are only three UIO pins"),
-            }
+            let pin = UioPin::from_index(index).expect("there are only three UIO pins");
+            // A `SquareWave` starts low, so the first edge a program sees is a
+            // rising one — the behaviour this has always had.
+            case = case.square_wave(pin, half_period);
         }
+        case
     }
 
     pub fn run(&self) -> Result<RunResults, ParserError> {
-        // Prepare the machine
+        // Compiled here rather than through `Program::source`, without a
+        // `catch_unwind`, so that a program which makes the compiler abort
+        // still aborts exactly as it did before the testbench existed. Only
+        // the testbench catches; this path deliberately does not.
         let parsed = AsmParser::parse(self.program)?;
         let bytecode = Translator::compile(&parsed);
-        let mut machine = Machine::new_with_program(self.machine_config.clone(), bytecode);
-        // Initialize variables
-        let before_emulation = Instant::now();
-        let mut emulated_cycles = 0;
-        // RUN!
-        while emulated_cycles < self.max_cycles {
-            // Prerequisites for the cycle
-            if self.interrupts.contains(&emulated_cycles) {
-                machine.trigger_key_interrupt();
-            }
-            if self.resets.contains(&emulated_cycles) {
-                machine.cpu_reset();
-            }
-            self.drive_square_waves(&mut machine, emulated_cycles);
-            // Trigger the next cycle
-            machine.trigger_key_clock();
-            emulated_cycles += 1;
-            // Bail if possible
-            if machine.state() != State::Running {
-                break;
-            }
-        }
-        // Assemble results
+
+        let outcome = self
+            .as_test_case(bytecode)
+            .execute()
+            .expect("BUG: an already compiled program cannot fail to compile");
+
         Ok(RunResults {
             config: self,
-            time_taken: before_emulation.elapsed(),
-            emulated_cycles,
-            machine,
+            time_taken: outcome.duration,
+            emulated_cycles: outcome.cycles,
+            machine: outcome.machine,
             _phantom: PhantomData,
         })
     }
 }
 
 impl RunExpectations {
+    /// Check these expectations against a finished run.
+    ///
+    /// Note this **short-circuits**: state, then FE, then FF, reporting only
+    /// the first mismatch. That is long-standing behaviour the CLI depends on.
+    /// A [`TestCase`] evaluates every expectation instead and reports them all,
+    /// which is usually what you want when writing new tests.
     pub fn verify(&self, result: &RunResults) -> Result<(), VerificationError> {
-        if self.state.is_some() && self.state != Some(result.machine.state()) {
-            Err(VerificationError::StateMismatch {
-                expected: self.state.unwrap(),
-                found: result.machine.state(),
-            })
-        } else if self.output_fe.is_some()
-            && self.output_fe != Some(result.machine.bus().output_fe())
-        {
-            Err(VerificationError::OutputFeMismatch {
-                expected: self.output_fe.unwrap(),
-                found: result.machine.bus().output_fe(),
-            })
-        } else if self.output_ff.is_some()
-            && self.output_ff != Some(result.machine.bus().output_ff())
-        {
-            Err(VerificationError::OutputFfMismatch {
-                expected: self.output_ff.unwrap(),
-                found: result.machine.bus().output_ff(),
-            })
-        } else {
-            Ok(())
+        let machine = &result.machine;
+        if let Some(expected) = self.state {
+            let found = machine.state();
+            if found != expected {
+                return Err(VerificationError::StateMismatch { expected, found });
+            }
         }
+        if let Some(expected) = self.output_fe {
+            let found = machine.bus().output_fe();
+            if found != expected {
+                return Err(VerificationError::OutputFeMismatch { expected, found });
+            }
+        }
+        if let Some(expected) = self.output_ff {
+            let found = machine.bus().output_ff();
+            if found != expected {
+                return Err(VerificationError::OutputFfMismatch { expected, found });
+            }
+        }
+        Ok(())
     }
 }
 
