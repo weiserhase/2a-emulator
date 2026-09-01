@@ -9,7 +9,10 @@ use tui::{
     widgets::{StatefulWidget, Widget},
 };
 
+use log::warn;
+
 use std::{
+    io,
     ops::{Deref, DerefMut},
     path::PathBuf,
 };
@@ -17,6 +20,7 @@ use std::{
 use crate::{
     args::InitialMachineConfiguration,
     helpers,
+    record::Ao1Recorder,
     tui::{
         display::Display,
         show_widgets::{MemoryWidget, RegisterBlockWidget},
@@ -74,6 +78,14 @@ pub struct MachineState {
     uio_squares: [Option<usize>; 3],
     /// Clock cycles counted since a square wave was last (re)configured.
     uio_square_cycle: usize,
+    /// Clock edges emulated since the session started.
+    ///
+    /// Deliberately not [`uio_square_cycle`](Self::uio_square_cycle), which
+    /// restarts whenever a wave is reconfigured. This one only ever counts up,
+    /// so a recording keeps a single consistent time axis.
+    cycle: usize,
+    /// Where the analog output AO1 is being written to, if anywhere.
+    ao1_recorder: Option<Ao1Recorder>,
     /// The clock frequency of the emulated machine, in Hertz.
     clock_frequency: f64,
     /// Currenly active program.
@@ -103,6 +115,8 @@ impl MachineState {
             auto_run_mode: false,
             uio_squares: [None; 3],
             uio_square_cycle: 0,
+            cycle: 0,
+            ao1_recorder: None,
             clock_frequency: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
             program: None,
         }
@@ -124,6 +138,8 @@ impl MachineState {
             auto_run_mode: false,
             uio_squares: [None; 3],
             uio_square_cycle: 0,
+            cycle: 0,
+            ao1_recorder: None,
             clock_frequency: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
             program: Some(path.into()),
         }
@@ -199,6 +215,41 @@ impl MachineState {
         }
         self.uio_square_cycle = self.uio_square_cycle.wrapping_add(1);
         self.machine.trigger_key_clock();
+        self.cycle = self.cycle.wrapping_add(1);
+        self.sample_ao1();
+    }
+
+    /// Start writing the analog output AO1 to `path`, as CSV.
+    ///
+    /// Truncates the file if it exists and replaces any recording already
+    /// running. The current voltage is written straight away, so the file
+    /// describes AO1 from this moment on rather than from its first change.
+    pub fn start_ao1_recording(&mut self, path: &str) -> io::Result<()> {
+        let mut recorder = Ao1Recorder::create(path)?;
+        recorder.sample(self.cycle, *self.machine.bus().board().digital_output1())?;
+        self.ao1_recorder = Some(recorder);
+        Ok(())
+    }
+
+    /// Stop writing the analog output AO1, if a recording is running.
+    pub fn stop_ao1_recording(&mut self) {
+        self.ao1_recorder = None;
+    }
+
+    /// Offer the current AO1 voltage to the recorder, if one is running.
+    ///
+    /// A recording that cannot be written is dropped rather than retried every
+    /// cycle: the disk is not going to get better while the machine runs, and
+    /// an error per clock edge would drown the log.
+    fn sample_ao1(&mut self) {
+        let byte = *self.machine.bus().board().digital_output1();
+        let cycle = self.cycle;
+        if let Some(recorder) = &mut self.ao1_recorder {
+            if let Err(err) = recorder.sample(cycle, byte) {
+                warn!("Recording AO1 failed, stopping: {}", err);
+                self.ao1_recorder = None;
+            }
+        }
     }
 
     pub fn toggle_auto_run_mode(&mut self) {
@@ -426,9 +477,16 @@ mod tests {
     /// UIO pins is the square wave generator.
     const IDLE: &str = "#! mrasm\nLOOP:\n    JR LOOP\n";
 
+    /// A program that ramps the DAC on ORG1 up, one step per iteration.
+    const RAMP: &str = "#! mrasm\n    CLR R0\nLOOP:\n    ST (0xF0), R0\n    INC R0\n    JR LOOP\n";
+
     fn idle_machine() -> MachineState {
-        let bytecode = Translator::compile(&AsmParser::parse(IDLE).expect("failed to parse"));
-        MachineState::new_with_program(&InitialMachineConfiguration::default(), "<idle>", bytecode)
+        machine_running(IDLE, "<idle>")
+    }
+
+    fn machine_running(program: &str, name: &str) -> MachineState {
+        let bytecode = Translator::compile(&AsmParser::parse(program).expect("failed to parse"));
+        MachineState::new_with_program(&InitialMachineConfiguration::default(), name, bytecode)
     }
 
     /// Clock `cycles` times, sampling a UIO pin before every edge.
@@ -446,6 +504,52 @@ mod tests {
             });
         }
         levels
+    }
+
+    #[test]
+    fn recording_ao1_writes_every_change_of_the_voltage() {
+        let path = std::env::temp_dir().join(format!("2a-tui-ao1-{}.csv", std::process::id()));
+        let mut machine = machine_running(RAMP, "<ramp>");
+        machine
+            .start_ao1_recording(&path.to_string_lossy())
+            .unwrap();
+        for _ in 0..64 {
+            machine.trigger_key_clock();
+        }
+        machine.stop_ao1_recording();
+
+        let csv = std::fs::read_to_string(&path).unwrap();
+        let mut lines = csv.lines();
+        assert_eq!(lines.next(), Some("cycle,volts"));
+        // The voltage before the first edge, then one row per DAC write. The
+        // loop is 17 cycles long, so 64 edges get through three of them.
+        assert_eq!(lines.next(), Some("0,0.00"));
+        let rows: Vec<&str> = lines.collect();
+        assert!(!rows.is_empty(), "the ramp never reached the DAC");
+        for row in &rows {
+            let (cycle, volts) = row.split_once(',').expect("a row is `cycle,volts`");
+            assert!(cycle.parse::<usize>().unwrap() <= 64);
+            assert!(volts.parse::<f32>().unwrap() <= 2.55);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_recording_that_was_stopped_is_not_written_to_again() {
+        let path = std::env::temp_dir().join(format!("2a-tui-stop-{}.csv", std::process::id()));
+        let mut machine = machine_running(RAMP, "<ramp>");
+        machine
+            .start_ao1_recording(&path.to_string_lossy())
+            .unwrap();
+        machine.stop_ao1_recording();
+        for _ in 0..64 {
+            machine.trigger_key_clock();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "cycle,volts\n0,0.00\n"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

@@ -247,6 +247,7 @@
 mod args;
 mod error;
 mod helpers;
+mod record;
 mod runner;
 
 #[cfg(feature = "interactive-tui")]

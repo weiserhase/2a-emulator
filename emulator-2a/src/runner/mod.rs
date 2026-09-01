@@ -6,11 +6,12 @@ use emulator_2a_lib::{
 use humantime::format_duration;
 use log::trace;
 
-use std::{fmt, fs::read_to_string};
+use std::{fmt, fs::read_to_string, path::Path};
 
 use crate::{
     args::{RunArgs, RunVerifySubcommand},
     error::Error,
+    record::Ao1Recorder,
 };
 
 pub fn execute_runner_with_args_and_print_results(args: &RunArgs) -> Result<(), Error> {
@@ -22,11 +23,17 @@ pub fn execute_runner_with_args_and_print_results(args: &RunArgs) -> Result<(), 
         .with_resets(args.resets.clone())
         .with_interrupts(args.interrupts.clone())
         .with_uio_squares(args.uio_squares())
+        .with_record_ao1(args.record_ao1.is_some())
         .with_program(&program)
         .build()
         .expect("Failed to create RunnerConfig");
     trace!("Running Runner..");
     let results = config.run()?;
+    // Written before the expectations are checked, so that a failed
+    // verification still leaves the recording to look at.
+    if let Some(path) = &args.record_ao1 {
+        write_ao1_recording(path, &results.ao1_trace)?;
+    }
     let status: Result<(), VerificationError> =
         if let Some(RunVerifySubcommand::Verify(verify_args)) = args.verify.clone() {
             trace!("Constructing expectations..");
@@ -37,6 +44,16 @@ pub fn execute_runner_with_args_and_print_results(args: &RunArgs) -> Result<(), 
         };
     print_run_results(args, &results);
     Ok(status?)
+}
+
+/// Write an AO1 trace collected during a run to `path`, as CSV.
+fn write_ao1_recording(path: &Path, trace: &[(usize, u8)]) -> Result<(), Error> {
+    trace!("Writing AO1 recording to {}..", path.to_string_lossy());
+    let mut recorder = Ao1Recorder::create(path).map_err(Error::recording)?;
+    for (cycle, byte) in trace {
+        recorder.sample(*cycle, *byte).map_err(Error::recording)?;
+    }
+    Ok(())
 }
 
 fn print_run_results(args: &RunArgs, res: &RunResults) {
@@ -105,6 +122,7 @@ mod tests {
             uio2_freq: None,
             uio3_freq: None,
             clock: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
+            record_ao1: None,
             verify: Some(RunVerifySubcommand::Verify(RunVerifyArgs {
                 state: Some(State::Running),
                 ..Default::default()
@@ -130,6 +148,7 @@ mod tests {
             uio2_freq: None,
             uio3_freq: None,
             clock: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
+            record_ao1: None,
             verify: Some(RunVerifySubcommand::Verify(RunVerifyArgs {
                 ff: Some(100),
                 ..Default::default()
@@ -153,6 +172,7 @@ mod tests {
             uio2_freq: None,
             uio3_freq: None,
             clock: 7_372_800.0,
+            record_ao1: None,
             verify: None,
         };
         // 7372800 / (2 * 1000)

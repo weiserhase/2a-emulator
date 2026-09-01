@@ -31,6 +31,9 @@ pub enum Error {
     /// Verification of a run failed. The first field is an explanation.
     #[error("Verification failed: {_0}")]
     RunVerification(#[from] VerificationError),
+    /// The CSV file for a recording could not be written.
+    #[error("The recording could not be written:\n{_0}")]
+    Recording(#[source] IOError),
 }
 
 impl Error {
@@ -45,5 +48,8 @@ impl Error {
     #[cfg(feature = "interactive-tui")]
     pub fn tui_init(err: IOError) -> Self {
         Error::TuiInitialization(err)
+    }
+    pub fn recording(err: IOError) -> Self {
+        Error::Recording(err)
     }
 }

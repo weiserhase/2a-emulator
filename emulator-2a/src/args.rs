@@ -138,6 +138,16 @@ pub struct RunArgs {
     #[arg(long, value_name = "FREQUENCY", value_parser = parse_frequency,
           default_value_t = DEFAULT_CLOCK_FREQUENCY)]
     pub clock: f64,
+    /// Record the analog output AO1 to FILE, as CSV.
+    ///
+    /// AO1 is what the 8-bit DAC behind the MR2DA2 output port ORG1 puts out:
+    /// the byte a program writes there divided by 100, so 0.00 V to 2.55 V.
+    ///
+    /// The file holds a `cycle,volts` row for every change of that voltage,
+    /// where the cycle counts the clock edges executed before the sample was
+    /// taken. A program that never writes to ORG1 leaves a single row.
+    #[arg(long = "record-ao1", value_name = "FILE")]
+    pub record_ao1: Option<PathBuf>,
     #[command(subcommand)]
     pub verify: Option<RunVerifySubcommand>,
 }

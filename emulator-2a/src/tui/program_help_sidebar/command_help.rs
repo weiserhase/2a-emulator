@@ -9,6 +9,7 @@ const COMMAND_HELP_DEFAULT: &[(&str, &str)] = &[
     ("set …", "Change a settings"),
     ("unset …", "Unset a bool setting"),
     ("square …", "Square wave on a UIO"),
+    ("record …", "Record AO1 to a CSV"),
     ("show …", "Select part to display"),
     ("next <N>", "Run N cycles"),
     ("quit", "Exit the program"),
@@ -45,6 +46,10 @@ const COMMAND_HELP_SQUARE: &[(&str, &str)] = &[
     ("UIO2 = <N>", "or a freq: 1kHz"),
     ("UIO3 = <N>", "0 stops the wave"),
 ];
+const COMMAND_HELP_RECORD: &[(&str, &str)] = &[
+    ("AO1 > FILE", "Write AO1 to FILE"),
+    ("off", "Stop recording"),
+];
 const COMMAND_HELP_LOAD: &[(&str, &str)] = &[("PATH", "Path to the program")];
 const COMMAND_HELP_NEXT: &[(&str, &str)] = &[("<N>", "Optional number of cycles")];
 
@@ -75,6 +80,8 @@ impl<'a> CommandHelpWidget<'a> {
             COMMAND_HELP_UNSET.len()
         } else if input.starts_with("square ") {
             COMMAND_HELP_SQUARE.len()
+        } else if input.starts_with("record ") {
+            COMMAND_HELP_RECORD.len()
         } else if input.starts_with("show ") {
             COMMAND_HELP_SHOW.len()
         } else if input.starts_with("next ") {
@@ -113,6 +120,8 @@ impl<'a> Widget for CommandHelpWidget<'a> {
             COMMAND_HELP_UNSET
         } else if input.starts_with("square ") {
             COMMAND_HELP_SQUARE
+        } else if input.starts_with("record ") {
+            COMMAND_HELP_RECORD
         } else if input.starts_with("show ") {
             COMMAND_HELP_SHOW
         } else if input.starts_with("next ") {

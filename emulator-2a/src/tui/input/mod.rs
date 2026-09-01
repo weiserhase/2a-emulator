@@ -96,6 +96,9 @@ pub enum Command<'a> {
     Show(Part),
     /// Execute the next N cycles.
     Next(usize),
+    /// Record the analog output AO1 to the file .0, or stop recording if
+    /// that is [`None`].
+    RecordAo1(Option<&'a str>),
     /// Quit the program.
     Quit,
 }

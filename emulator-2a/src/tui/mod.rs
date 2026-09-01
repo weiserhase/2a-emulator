@@ -283,6 +283,14 @@ impl Tui {
                         self.machine.trigger_key_clock()
                     }
                 }
+                Command::RecordAo1(Some(path)) => {
+                    if let Err(e) = self.machine.start_ao1_recording(path) {
+                        warn!("Failed to record AO1: {}", e);
+                        self.notification_state.current =
+                            Some(format!("Failed to record AO1 to {}:\n\n{}", path, e));
+                    }
+                }
+                Command::RecordAo1(None) => self.machine.stop_ao1_recording(),
                 Command::Quit => return true,
             }
         } else {

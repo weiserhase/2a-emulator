@@ -3,7 +3,7 @@ use nom::{
     branch::alt,
     bytes::complete::{is_a, tag, tag_no_case},
     character::complete::{digit1, hex_digit1},
-    combinator::{complete, map, map_res, opt, rest, value},
+    combinator::{complete, map, map_res, opt, rest, value, verify},
     number::complete::{double, float},
     sequence::{delimited, preceded, terminated, tuple},
     IResult,
@@ -195,6 +195,23 @@ fn cmd_square_uio(input: &str) -> IResult<&str, Command> {
     )(input)
 }
 
+/// `record AO1 > out.csv` and `record off`
+///
+/// The path is whatever follows the `>`, trimmed, so it may contain spaces —
+/// the same deal `load` gives.
+fn cmd_record_ao1(input: &str) -> IResult<&str, Command> {
+    let path = verify(map(rest, str::trim), |path: &str| !path.is_empty());
+    let start = map(
+        tuple((tag_no_case("AO1"), ws_opt, tag(">"), ws_opt, path)),
+        |(_, _, _, _, path)| Command::RecordAo1(Some(path)),
+    );
+    let stop = value(
+        Command::RecordAo1(None),
+        alt((tag_no_case("off"), tag_no_case("stop"))),
+    );
+    preceded(terminated(tag_no_case("record"), ws), alt((start, stop)))(input)
+}
+
 /// `show blub`
 fn cmd_show(input: &str) -> IResult<&str, Command> {
     map(
@@ -229,6 +246,7 @@ pub fn parse_cmd(input: &str) -> IResult<&str, Command> {
         cmd_set_uiox,
         cmd_set_clock,
         cmd_square_uio,
+        cmd_record_ao1,
         cmd_show,
         cmd_next,
         cmd_quit,
@@ -308,6 +326,34 @@ mod tests {
     }
 
     #[test]
+    fn cmd_record_ao1_works() {
+        let parse = cmd_record_ao1;
+        use Command::*;
+
+        assert_eq!(
+            parse("record AO1 > out.csv"),
+            Ok(("", RecordAo1(Some("out.csv"))))
+        );
+        assert_eq!(
+            parse("record ao1>out.csv"),
+            Ok(("", RecordAo1(Some("out.csv"))))
+        );
+        assert_eq!(
+            parse("record AO1 >  a b/c.csv  "),
+            Ok(("", RecordAo1(Some("a b/c.csv"))))
+        );
+        assert_eq!(parse("record off"), Ok(("", RecordAo1(None))));
+        assert_eq!(parse("record STOP"), Ok(("", RecordAo1(None))));
+        // A missing path is not a recording.
+        assert!(parse("record AO1 >").is_err());
+        assert!(parse("record AO1 >   ").is_err());
+        assert!(parse("record AO1 out.csv").is_err());
+        assert!(parse("record").is_err());
+        // AO2 is not recorded.
+        assert!(parse("record AO2 > out.csv").is_err());
+    }
+
+    #[test]
     fn cmd_next_works() {
         let parse = cmd_next;
         use Command::*;
@@ -369,6 +415,11 @@ mod tests {
         assert_eq!(parse("unset J1"), Ok(("", SetJ1(false))));
         assert_eq!(parse("unset J2"), Ok(("", SetJ2(false))));
         assert_eq!(parse("set UIO1"), Ok(("", SetUio1(true))));
+        assert_eq!(
+            parse("  record AO1 > out.csv  "),
+            Ok(("", RecordAo1(Some("out.csv"))))
+        );
+        assert_eq!(parse("record off"), Ok(("", RecordAo1(None))));
         assert_eq!(parse("\tset UIO2"), Ok(("", SetUio2(true))));
         assert_eq!(parse("set UIO3"), Ok(("", SetUio3(true))));
         assert_eq!(parse("unset UIO1"), Ok(("", SetUio1(false))));
