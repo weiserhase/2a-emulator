@@ -1,0 +1,19 @@
+[package]
+name = "arith-testbench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Testbenches for the arithmetic routines in this directory"
+
+# Deliberately its own workspace, so this crate is *not* a member of the
+# emulator's. That makes it exactly what an external project looks like: it
+# depends on `emulator-2a-lib` and nothing else, and it builds and tests on its
+# own with `cargo test` from this directory.
+[workspace]
+
+[dependencies]
+emulator-2a-lib = { path = "../../emulator-2a-lib" }
+
+# The sweep is only sensible in release: it is ~30x slower in a debug build.
+[profile.release]
+lto = true
