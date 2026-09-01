@@ -72,12 +72,14 @@ macro_rules! impl_arbitrary_for_bitflags {
 mod alu;
 mod board;
 mod bus;
+mod input;
 mod instruction;
 mod microprogram_ram;
 mod raw;
 mod register;
 #[cfg(test)]
 mod tests;
+mod uio;
 
 use crate::{
     compiler::ByteCode,
@@ -86,11 +88,13 @@ use crate::{
 pub use alu::{AluInput, AluOutput, AluSelect};
 pub use board::{Board, InterruptSource, DAICR, DAISR, DASR};
 pub use bus::{Bus, MISR};
+pub use input::InputRegister;
 pub use instruction::{Instruction, InstructionRegister};
 pub use microprogram_ram::{MicroprogramRam, Word};
 pub(crate) use raw::Interrupt;
 pub use raw::{RawMachine, Signals, State};
 pub use register::{Flags, Register, RegisterNumber};
+pub use uio::{SquareWave, UioPin};
 
 /// A higher level abstraction over the [`RawMachine`].
 ///
@@ -334,6 +338,25 @@ impl Machine {
             .bus_mut()
             .board_mut()
             .set_universal_input_output3(uio3)
+    }
+
+    /// Set the universal I/O port selected by `pin`.
+    ///
+    /// The counterpart to the three `set_universal_input_outputN` methods, for
+    /// code that only knows which pin it wants at run time.
+    ///
+    /// ```
+    /// # use emulator_2a_lib::machine::{Machine, MachineConfig, UioPin, DASR};
+    /// let mut machine = Machine::new(MachineConfig::default());
+    /// machine.set_uio(UioPin::Uio2, true);
+    /// assert!(machine.bus().board().dasr().contains(DASR::UIO_2));
+    /// ```
+    pub fn set_uio(&mut self, pin: UioPin, level: bool) {
+        match pin {
+            UioPin::Uio1 => self.set_universal_input_output1(level),
+            UioPin::Uio2 => self.set_universal_input_output2(level),
+            UioPin::Uio3 => self.set_universal_input_output3(level),
+        }
     }
 
     pub fn set_step_mode(&mut self, step_mode: StepMode) {

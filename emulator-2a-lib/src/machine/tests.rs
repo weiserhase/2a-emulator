@@ -687,15 +687,12 @@ fn count_square_wave(program: &str, edges: usize, half: usize, warmup: usize) ->
         State::Running,
         "the program halted during setup"
     );
-    for _ in 0..edges {
-        machine.set_universal_input_output1(true);
-        for _ in 0..half {
-            machine.trigger_key_clock();
-        }
-        machine.set_universal_input_output1(false);
-        for _ in 0..half {
-            machine.trigger_key_clock();
-        }
+    // Held high first, so each iteration is a rising edge followed by a falling
+    // one — the same shape the loop that used to live here produced by hand.
+    let wave = SquareWave::new(half).starting_high().starting_at(warmup);
+    for cycle in warmup..(warmup + 2 * half * edges) {
+        wave.drive(&mut machine, UioPin::Uio1, cycle);
+        machine.trigger_key_clock();
     }
     machine.bus().output_ff()
 }
