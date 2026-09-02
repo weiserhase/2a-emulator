@@ -86,20 +86,24 @@ impl<'a> ProgramInfoWidget<'a> {
 
 impl<'a> Widget for ProgramInfoWidget<'a> {
     fn render(self, mut area: Rect, buf: &mut Buffer) {
+        if area.height == 0 {
+            return;
+        }
         // Render header
         let header = super::make_header("Info", area.width);
         buf.set_string(area.left(), area.top(), header, *helpers::DIMMED_BOLD);
-        area.y += 1;
-        area.height -= 1;
-        self.render_program(area, buf);
-        area.y += 1;
-        area.height -= 1;
-        self.render_freq(area, buf);
-        area.y += 1;
-        area.height -= 1;
-        self.render_freq_measured(area, buf);
-        area.y += 1;
-        area.height -= 1;
-        self.render_state(area, buf);
+        // Every line is only drawn if the area still has room for it
+        let lines: [fn(&Self, Rect, &mut Buffer); 4] = [
+            Self::render_program,
+            Self::render_freq,
+            Self::render_freq_measured,
+            Self::render_state,
+        ];
+        for render_line in lines.iter() {
+            if !super::advance_line(&mut area) {
+                break;
+            }
+            render_line(&self, area, buf);
+        }
     }
 }

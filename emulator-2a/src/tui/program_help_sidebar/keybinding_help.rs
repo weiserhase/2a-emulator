@@ -92,7 +92,7 @@ impl KeybindingHelpWidget {
         }
         spaced.render(area, buf)
     }
-    fn render_quit(area: Rect, buf: &mut Buffer) {
+    fn render_quit(area: Rect, buf: &mut Buffer, _state: &mut KeybindingHelpState) {
         // Nothing to highlight: by the time a redraw could show it, the
         // session is over.
         SpacedStr::from(BIND_QUIT.0, BIND_QUIT.1).render(area, buf)
@@ -103,30 +103,28 @@ impl StatefulWidget for KeybindingHelpWidget {
     type State = KeybindingHelpState;
 
     fn render(self, mut area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        if area.height == 0 {
+            return;
+        }
         // Render header
         let header = super::make_header("Keybindings", area.width);
         buf.set_string(area.left(), area.top(), header, *helpers::DIMMED_BOLD);
-        area.y += 1;
-        area.height -= 1;
-        KeybindingHelpWidget::render_clk(area, buf, state);
-        area.y += 1;
-        area.height -= 1;
-        KeybindingHelpWidget::render_toggle_autorun(area, buf, state);
-        area.y += 1;
-        area.height -= 1;
-        KeybindingHelpWidget::render_toggle_asm_step(area, buf, state);
-        area.y += 1;
-        area.height -= 1;
-        KeybindingHelpWidget::render_reset(area, buf, state);
-        area.y += 1;
-        area.height -= 1;
-        KeybindingHelpWidget::render_edge_int(area, buf, state);
-        area.y += 1;
-        area.height -= 1;
-        KeybindingHelpWidget::render_continue(area, buf, state);
-        area.y += 1;
-        area.height -= 1;
-        KeybindingHelpWidget::render_quit(area, buf);
+        // Every binding is only drawn if the area still has room for it
+        let bindings: [fn(Rect, &mut Buffer, &mut KeybindingHelpState); 7] = [
+            KeybindingHelpWidget::render_clk,
+            KeybindingHelpWidget::render_toggle_autorun,
+            KeybindingHelpWidget::render_toggle_asm_step,
+            KeybindingHelpWidget::render_reset,
+            KeybindingHelpWidget::render_edge_int,
+            KeybindingHelpWidget::render_continue,
+            KeybindingHelpWidget::render_quit,
+        ];
+        for render_binding in bindings.iter() {
+            if !super::advance_line(&mut area) {
+                break;
+            }
+            render_binding(area, buf, state);
+        }
     }
 }
 

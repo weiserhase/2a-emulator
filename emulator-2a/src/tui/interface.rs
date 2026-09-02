@@ -15,7 +15,7 @@ use crate::{
 
 pub const MINIMUM_ALLOWED_WIDTH: u16 = 76;
 pub const MINIMUM_ALLOWED_HEIGHT: u16 = 28;
-const RIGHT_SIDEBAR_WIDTH: u16 = 35;
+pub const RIGHT_SIDEBAR_WIDTH: u16 = 35;
 const INPUT_AREA_HEIGHT: u16 = 2;
 
 const ERROR_HEIGHT_TOO_SMALL: &[TextSlice] = &[
@@ -213,4 +213,75 @@ pub enum TextSlice<'a> {
     Raw(&'a str),
     /// Text with associated color.
     Colored(&'a str, Color),
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tui::{buffer::Buffer, layout::Rect, widgets::StatefulWidget};
+
+    use super::{Interface, MINIMUM_ALLOWED_HEIGHT, MINIMUM_ALLOWED_WIDTH};
+    use crate::{
+        args::InteractiveArgs,
+        tui::{program_help_sidebar::ProgramDisplayState, Tui},
+    };
+
+    /// Every prefix that makes the command help widget change its height.
+    const INPUTS: &[&str] = &[
+        "", "load ", "set ", "unset ", "square ", "record ", "show ", "next ",
+    ];
+
+    /// A [`Tui`] displaying a program long enough to fill the sidebar.
+    fn tui_with_long_program(input: &str) -> Tui {
+        let args = InteractiveArgs {
+            program: None,
+            clock: 7_372_800.0,
+            init: Default::default(),
+        };
+        let mut tui = Tui::new(&args).expect("creating the tui failed");
+        tui.program_display_state = ProgramDisplayState {
+            lines: (0..100)
+                .map(|idx| (idx..idx + 1, format!("line {}", idx)))
+                .collect(),
+            current_top_line_idx: 0,
+        };
+        for c in input.chars() {
+            tui.input_field.handle(KeyEvent {
+                modifiers: KeyModifiers::empty(),
+                code: KeyCode::Char(c),
+            });
+        }
+        tui
+    }
+
+    /// Drawing must never reach outside of the terminal, not even at the
+    /// smallest size we still draw the interface at, and not while an input
+    /// that grows the command help is being typed.
+    #[test]
+    fn the_interface_stays_inside_the_terminal() {
+        let widths = [MINIMUM_ALLOWED_WIDTH, MINIMUM_ALLOWED_WIDTH + 1, 184];
+        for &width in widths.iter() {
+            for height in MINIMUM_ALLOWED_HEIGHT..=MINIMUM_ALLOWED_HEIGHT + 4 {
+                for input in INPUTS {
+                    let mut tui = tui_with_long_program(input);
+                    let terminal = Rect::new(0, 0, width, height);
+                    let mut buf = Buffer::empty(terminal);
+                    Interface.render(terminal, &mut buf, &mut tui);
+                }
+            }
+        }
+    }
+
+    /// Terminals that are too small get the error message instead.
+    #[test]
+    fn a_tiny_terminal_shows_an_error() {
+        for width in 1..MINIMUM_ALLOWED_WIDTH + 2 {
+            for height in 1..MINIMUM_ALLOWED_HEIGHT {
+                let mut tui = tui_with_long_program("set ");
+                let terminal = Rect::new(0, 0, width, height);
+                let mut buf = Buffer::empty(terminal);
+                Interface.render(terminal, &mut buf, &mut tui);
+            }
+        }
+    }
 }

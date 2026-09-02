@@ -96,6 +96,9 @@ impl<'a> CommandHelpWidget<'a> {
 
 impl<'a> Widget for CommandHelpWidget<'a> {
     fn render(self, mut area: Rect, buf: &mut Buffer) {
+        if area.height == 0 {
+            return;
+        }
         // Current input in lowercase
         let input = self.0.to_lowercase();
         // Render header
@@ -131,8 +134,10 @@ impl<'a> Widget for CommandHelpWidget<'a> {
         };
 
         for (left, right) in help_array {
-            area.y += 1;
-            area.height -= 1;
+            // A short terminal may not have room for every completion
+            if !super::advance_line(&mut area) {
+                break;
+            }
             let mut spaced = SpacedStr::from(left, right);
             if !input.is_empty() {
                 spaced = spaced

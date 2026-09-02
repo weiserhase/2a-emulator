@@ -65,50 +65,66 @@ impl StatefulWidget for ProgramHelpSidebar {
     /// Input registers FC, FD, FE, FF.
     type State = Tui;
 
-    fn render(self, mut area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        if area.height == 0 {
+            return;
+        }
         // Render the bottom line
         buf.set_string(
             area.left(),
-            area.bottom().saturating_sub(1),
+            area.bottom() - 1,
             "─".repeat(area.width as usize),
             *helpers::DIMMED,
         );
-        area.height -= 1;
-        // Render the command help widget right at the bottom
+        // Hand out the remaining lines, fixed size widgets first. A terminal
+        // that is too short to show everything - the command help grows by
+        // six lines while a `set` is being typed - thus only clips the
+        // command help and the program display, both of which shrink
+        // gracefully, instead of dropping lines of the info widget.
         let current_input: String = state.input_field.current().iter().collect();
-        let command_help_height = CommandHelpWidget::calculate_height(&current_input);
-        let command_help_area = Rect {
-            y: area.bottom() - command_help_height,
-            height: command_help_height,
-            ..area
-        };
-        CommandHelpWidget(&current_input).render(command_help_area, buf);
-        area.height -= command_help_height;
-        // Render the keybindings help
-        let keybinding_help_height = KeybindingHelpWidget::calculate_height();
-        let keybinding_help_area = Rect {
-            y: area.bottom() - keybinding_help_height,
-            height: keybinding_help_height,
-            ..area
-        };
-        KeybindingHelpWidget.render(keybinding_help_area, buf, &mut state.keybinding_state);
-        area.height -= keybinding_help_height;
-        // Render the info widget right at the top
-        let info_height = ProgramInfoWidget::calculate_height();
+        let mut left = area.height - 1;
+        let info_height = ProgramInfoWidget::calculate_height().min(left);
+        left -= info_height;
+        let keybinding_help_height = KeybindingHelpWidget::calculate_height().min(left);
+        left -= keybinding_help_height;
+        let command_help_height = CommandHelpWidget::calculate_height(&current_input).min(left);
+        left -= command_help_height;
+        // Whatever is left over goes to the program display
+        let program_display_height = left;
+
+        // Render the widgets from the top down
+        let mut y = area.y;
         let info_area = Rect {
+            y,
             height: info_height,
             ..area
         };
         ProgramInfoWidget::from(state).render(info_area, buf);
-        area.y += info_height;
-        area.height -= info_height;
-        // The rest of the area can be used for the program display
-        let program_display_area = area;
+        y += info_height;
+        let program_display_area = Rect {
+            y,
+            height: program_display_height,
+            ..area
+        };
         ProgramDisplayWidget(*state.machine().registers().get(RegisterNumber::R3)).render(
             program_display_area,
             buf,
             &mut state.program_display_state,
         );
+        y += program_display_height;
+        let keybinding_help_area = Rect {
+            y,
+            height: keybinding_help_height,
+            ..area
+        };
+        KeybindingHelpWidget.render(keybinding_help_area, buf, &mut state.keybinding_state);
+        y += keybinding_help_height;
+        let command_help_area = Rect {
+            y,
+            height: command_help_height,
+            ..area
+        };
+        CommandHelpWidget(&current_input).render(command_help_area, buf);
     }
 }
 
@@ -176,6 +192,20 @@ impl Widget for SpacedStr<'_, '_> {
     }
 }
 
+/// Move `area` down to the next line, shrinking it accordingly.
+///
+/// Returns `false` if the area has no line left, in which case `area` is
+/// left untouched. Widgets use this to stop drawing instead of running past
+/// the area they were given.
+fn advance_line(area: &mut Rect) -> bool {
+    if area.height <= 1 {
+        return false;
+    }
+    area.y += 1;
+    area.height -= 1;
+    true
+}
+
 /// Create a header.
 ///
 /// # Example
@@ -190,4 +220,66 @@ fn make_header(title: &str, width: u16) -> String {
     ret += "╺";
     ret += &"━".repeat((width as usize).saturating_sub(ret.width()));
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tui::{buffer::Buffer, layout::Rect, widgets::StatefulWidget};
+
+    use super::{ProgramDisplayState, ProgramHelpSidebar};
+    use crate::{
+        args::InteractiveArgs,
+        tui::{
+            interface::{MINIMUM_ALLOWED_HEIGHT, MINIMUM_ALLOWED_WIDTH, RIGHT_SIDEBAR_WIDTH},
+            Tui,
+        },
+    };
+
+    /// Every prefix that makes the command help widget change its height.
+    const INPUTS: &[&str] = &[
+        "", "load ", "set ", "unset ", "square ", "record ", "show ", "next ",
+    ];
+
+    /// A [`Tui`] displaying a program long enough to fill any sidebar.
+    fn tui_with_long_program(input: &str) -> Tui {
+        let args = InteractiveArgs {
+            program: None,
+            clock: 7_372_800.0,
+            init: Default::default(),
+        };
+        let mut tui = Tui::new(&args).expect("creating the tui failed");
+        tui.program_display_state = ProgramDisplayState {
+            lines: (0..100)
+                .map(|idx| (idx..idx + 1, format!("line {}", idx)))
+                .collect(),
+            current_top_line_idx: 0,
+        };
+        for c in input.chars() {
+            tui.input_field.handle(KeyEvent {
+                modifiers: KeyModifiers::empty(),
+                code: KeyCode::Char(c),
+            });
+        }
+        tui
+    }
+
+    /// The sidebar must stay inside the area it was given, no matter how
+    /// tall the terminal is or how much the command help wants to show.
+    #[test]
+    fn sidebar_stays_inside_its_area() {
+        for height in 0..=MINIMUM_ALLOWED_HEIGHT + 4 {
+            for input in INPUTS {
+                let mut tui = tui_with_long_program(input);
+                let terminal = Rect::new(0, 0, MINIMUM_ALLOWED_WIDTH, height);
+                let mut buf = Buffer::empty(terminal);
+                let area = Rect {
+                    x: terminal.right() - RIGHT_SIDEBAR_WIDTH,
+                    width: RIGHT_SIDEBAR_WIDTH,
+                    ..terminal
+                };
+                ProgramHelpSidebar.render(area, &mut buf, &mut tui);
+            }
+        }
+    }
 }

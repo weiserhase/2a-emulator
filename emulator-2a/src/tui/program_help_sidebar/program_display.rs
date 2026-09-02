@@ -29,14 +29,16 @@ pub struct ProgramDisplayWidget(pub u8);
 
 impl StatefulWidget for ProgramDisplayWidget {
     type State = ProgramDisplayState;
-    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+    fn render(self, mut area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        if area.height == 0 {
+            return;
+        }
         let header = super::make_header("Program", area.width);
         buf.set_string(area.left(), area.top(), header, *helpers::DIMMED_BOLD);
-        let area = Rect {
-            y: area.y + 1,
-            height: area.height - 1,
-            ..area
-        };
+        // Only the header fits, there is no room left for the program itself
+        if !super::advance_line(&mut area) {
+            return;
+        }
         let area_height = area.height as usize;
         let current_line_idx = state.index_for_address(self.0).unwrap_or_default();
         let lines_of_context = MAX_LINES_OF_CONTEXT.min(area_height / 2);
