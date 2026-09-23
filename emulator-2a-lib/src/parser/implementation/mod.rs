@@ -209,10 +209,11 @@ fn validate_lines(lines: &[Line]) -> Result<(), ParserError> {
                 | Instruction::Jr(label)
                 | Instruction::Call(label) => vec![label.clone()],
                 Instruction::LdConstant(_, c) => const_to_vec(c),
-                Instruction::LdMemAddress(_, mem) | Instruction::St(mem, _) => mem_to_vec(mem),
-                Instruction::Dec(src) | Instruction::Ldsp(src) | Instruction::Ldfr(src) => {
-                    src_to_vec(src)
-                }
+                Instruction::LdMemAddress(_, mem)
+                | Instruction::St(mem, _)
+                | Instruction::JmpMemAddress(mem) => mem_to_vec(mem),
+                Instruction::Ldsp(src) | Instruction::Ldfr(src) => src_to_vec(src),
+                Instruction::Dec(dst) => dst_to_vec(dst),
                 Instruction::Bits(dst, src)
                 | Instruction::Bitc(dst, src)
                 | Instruction::Cmp(dst, src)
@@ -547,11 +548,11 @@ fn parse_instruction_inc(inc: Pair<Rule>) -> Instruction {
 }
 /// Parse a `dec` rule into an [`Instruction`].
 fn parse_instruction_dec(dec: Pair<Rule>) -> Instruction {
-    let (_, source) = inner_tuple! { dec;
-        sep_ip     => ignore;
-        source     => parse_source;
+    let (_, destination) = inner_tuple! { dec;
+        sep_ip      => ignore;
+        destination => parse_destination;
     };
-    Instruction::Dec(source)
+    Instruction::Dec(destination)
 }
 /// Parse a `source` rule into a [`Source`].
 fn parse_source(source: Pair<Rule>) -> Source {
@@ -834,11 +835,15 @@ fn parse_instruction_ldfr(ldfr: Pair<Rule>) -> Instruction {
 }
 /// Parse a `jmp` rule into an [`Instruction`].
 fn parse_instruction_jmp(jmp: Pair<Rule>) -> Instruction {
-    let (_, label) = inner_tuple! { jmp;
-        sep_ip       => ignore;
-        raw_label => parse_raw_label;
+    let (_, target) = inner_tuple! { jmp;
+        sep_ip              => ignore;
+        memory | raw_label  => id;
     };
-    Instruction::Jmp(label)
+    match target.as_rule() {
+        Rule::memory => Instruction::JmpMemAddress(parse_memory(target)),
+        Rule::raw_label => Instruction::Jmp(parse_raw_label(target)),
+        _ => unreachable!(),
+    }
 }
 /// Parse a `jcs` rule into an [`Instruction`].
 fn parse_instruction_jcs(jcs: Pair<Rule>) -> Instruction {

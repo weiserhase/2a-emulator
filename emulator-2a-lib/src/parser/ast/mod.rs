@@ -134,8 +134,11 @@ pub enum Instruction {
     Div(Register, Register),
     /// Increase the register by 1.
     Inc(Register),
-    /// Decrease the source by 1.
-    Dec(Source),
+    /// Decrease the destination by 1.
+    ///
+    /// The destination may use any addressing mode, so `DEC (0xFF)` and
+    /// `DEC (R0+)` decrement a memory cell in place.
+    Dec(Destination),
     /// Negate a register. (twos complement)
     Neg(Register),
     /// Logic and between two registers.
@@ -186,8 +189,10 @@ pub enum Instruction {
     Ldsp(Source),
     /// Load flag register from source.
     Ldfr(Source),
-    /// Jump.
+    /// Jump to the address of a label.
     Jmp(Label),
+    /// Jump to the address stored in a memory cell. (indirect jump)
+    JmpMemAddress(MemAddress),
     /// Jump if carry set.
     Jcs(Label),
     /// Jump if carry cleared.

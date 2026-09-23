@@ -182,10 +182,7 @@ impl Translator {
             Mul(rd, rs) => from_base_and_two_regs(0b1011_0000, rd, rs),
             Div(rd, rs) => from_base_and_two_regs(0b1100_0000, rd, rs),
             Inc(reg) => from_base_and_reg(0b0100_0100, reg),
-            Dec(src) => match src {
-                Source::Register(reg) => from_base_and_reg(0b0101_0000, reg),
-                _ => unimplemented!("DEC [something other than R*] does not work yet"),
-            },
+            Dec(dst) => from_base_and_dst(0b0101_0000, &dst),
             Neg(reg) => from_base_and_reg(0b0011_0100, reg),
             And(rd, rs) => from_base_and_two_regs(0b1001_0000, rd, rs),
             Or(rd, rs) => from_base_and_two_regs(0b1010_0000, rd, rs),
@@ -218,6 +215,11 @@ impl Translator {
             Ldsp(src) => from_bases_and_src(0b1111_0000, 0b0100_0000, &src),
             Ldfr(src) => from_bases_and_src(0b1111_0000, 0b0100_0100, &src),
             Jmp(label) => vec![Byte(0b1111_1011), Label(label), Byte(0b0001_0011)],
+            // `JMP (adr)` is `MOV PC, (adr)`, an indirect jump through the
+            // address stored in the memory cell.
+            JmpMemAddress(mem) => {
+                compile_instruction_mov(Register::R3.into(), Source::MemAddress(mem))
+            }
             Jcs(label) => relative_jump(0b001, label, self.next_addr),
             Jcc(label) => relative_jump(0b101, label, self.next_addr),
             Jzs(label) => relative_jump(0b010, label, self.next_addr),
@@ -482,6 +484,24 @@ fn from_bases_and_src(b1: u8, b2: u8, src: &Source) -> Vec<ByteOrLabel> {
 fn from_base_and_reg(base: u8, reg: Register) -> Vec<ByteOrLabel> {
     let reg = reg_to_u8(reg);
     vec![ByteOrLabel::Byte(base + reg)]
+}
+
+/// Create a byte vector from a base and a destination in any addressing mode.
+/// ```text
+/// 0b0101_11_11 [0b10111001]
+///   -BASE- MD RD ---addr---
+/// ```
+/// The address byte is only emitted for `(adr)`, where the destination is the
+/// memory cell named by a constant or a label.
+fn from_base_and_dst(base: u8, dst: &Destination) -> Vec<ByteOrLabel> {
+    use ByteOrLabel::*;
+    let addr_mode = destination_addr_mode(dst) << 2;
+    let register = destination_register(dst);
+    let mut ret = vec![Byte(base + addr_mode + register)];
+    if let Destination::MemAddress(MemAddress::Constant(c)) = dst {
+        ret.push(c.clone().into());
+    }
+    ret
 }
 
 /// Create a byte vector from a base, a destination register and a source register.

@@ -69,7 +69,7 @@ sub           =  { ^"SUB" ~ sep_ip ~ register ~ sep_pp ~ register }
 mul           =  { ^"MUL" ~ sep_ip ~ register ~ sep_pp ~ register }
 div           =  { ^"DIV" ~ sep_ip ~ register ~ sep_pp ~ register }
 inc           =  { ^"INC" ~ sep_ip ~ register }
-dec           =  { ^"DEC" ~ sep_ip ~ source   }
+dec           =  { ^"DEC" ~ sep_ip ~ destination }
 // Logic operations
 and           =  { ^"AND"  ~ sep_ip ~ register    ~ sep_pp ~ register }
 or            =  { ^"OR"   ~ sep_ip ~ register    ~ sep_pp ~ register }
@@ -100,7 +100,7 @@ popf          =  { ^"POPF"  }
 ldsp          =  { ^"LDSP"  ~ sep_ip ~ source      }
 ldfr          =  { ^"LDFR"  ~ sep_ip ~ source      }
 // Decision-Making operations
-jmp           =  { ^"JMP" ~ sep_ip ~ raw_label }
+jmp           =  { ^"JMP" ~ sep_ip ~ ( memory | raw_label ) }
 jcs           =  { ^"JCS" ~ sep_ip ~ raw_label }
 jcc           =  { ^"JCC" ~ sep_ip ~ raw_label }
 jzs           =  { ^"JZS" ~ sep_ip ~ raw_label }
