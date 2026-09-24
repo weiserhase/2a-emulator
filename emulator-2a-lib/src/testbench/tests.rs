@@ -410,18 +410,25 @@ fn cycle_expectations_hold_and_fail_correctly() {
 #[test]
 fn the_stacksize_fixtures_report_their_documented_limits() {
     // Each of these recurses until the stack supervision stops the machine, and
-    // the counter it left in FF is the number of frames it managed.
-    for (fixture, expected_ff) in [
-        ("01-stacksize-16.asm", 16),
-        ("02-stacksize-32.asm", 32),
-        ("03-stacksize-48.asm", 48),
-        ("04-stacksize-64.asm", 64),
-        ("05-stacksize-0.asm", 229),
+    // the counter it left in FF is the number of frames it managed. `*STACKSIZE`
+    // only halts in strict mode; without a limit the stack runs into the
+    // program, which halts on the real machine as well.
+    let strict = MachineConfig {
+        strict_supervision: true,
+        ..MachineConfig::default()
+    };
+    for (fixture, expected_ff, config) in [
+        ("01-stacksize-16.asm", 16, strict.clone()),
+        ("02-stacksize-32.asm", 32, strict.clone()),
+        ("03-stacksize-48.asm", 48, strict.clone()),
+        ("04-stacksize-64.asm", 64, strict.clone()),
+        ("05-stacksize-0.asm", 229, MachineConfig::default()),
     ] {
         let report = TestCase::new(fixture)
             .program(super::Program::file(format!(
                 "../testing/programs/{fixture}"
             )))
+            .machine_config(config.clone())
             .max_cycles(10_000)
             .expect_error_stopped()
             .expect_output_ff(expected_ff)
@@ -433,6 +440,7 @@ fn the_stacksize_fixtures_report_their_documented_limits() {
             .program(super::Program::file(format!(
                 "../testing/programs/{fixture}"
             )))
+            .machine_config(config)
             .max_cycles(10_000)
             .expect_output_ff(expected_ff.wrapping_add(1))
             .run();

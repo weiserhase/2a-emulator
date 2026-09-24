@@ -92,7 +92,7 @@ pub use input::InputRegister;
 pub use instruction::{Instruction, InstructionRegister};
 pub use microprogram_ram::{MicroprogramRam, Word};
 pub(crate) use raw::Interrupt;
-pub use raw::{RawMachine, Signals, State};
+pub use raw::{RawMachine, Signals, State, SupervisionWarning};
 pub use register::{Flags, Register, RegisterNumber};
 pub use uio::{SquareWave, UioPin};
 
@@ -170,6 +170,8 @@ impl Machine {
         self.set_universal_input_output1(config.universal_input_output1);
         self.set_universal_input_output2(config.universal_input_output2);
         self.set_universal_input_output3(config.universal_input_output3);
+        self.raw_mut()
+            .set_strict_supervision(config.strict_supervision);
     }
 
     /// Get the currently active [`StepMode`].
@@ -467,6 +469,9 @@ pub struct MachineConfig {
     pub input_fd: u8,
     pub input_fe: u8,
     pub input_ff: u8,
+    /// Halt on a [`SupervisionWarning`] instead of only reporting it.
+    /// See [`RawMachine::set_strict_supervision`].
+    pub strict_supervision: bool,
 }
 
 /// Possible step modes for execution.

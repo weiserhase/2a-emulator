@@ -1,9 +1,11 @@
 #! mrasm
 
-; The zero programsize should set the maximum allowed program counter value to 0xEF
-; If this program errors before executing 720 cycles, something went wrong
-; Since NOP takes 3 cycles, the program should be fine for 0xF0 * 3 = 720 cycles
-; Executing the program for 721 cycles should cause an error
+; A NOP slide through all 240 bytes of RAM (0x00 to 0xEF).
+; Fetching the NOP at 0xEF moves the PC to 0xF0, into the I/O area, which
+; halts the machine with an error. That happens in cycle 720 = 0xF0 * 3.
+; The slide fills the stack area as well, so the stack must be unlimited.
+
+    *STACKSIZE 0
 
     NOP ; A NOP-slide through the memory
     NOP

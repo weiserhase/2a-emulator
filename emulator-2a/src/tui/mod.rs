@@ -5,7 +5,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use emulator_2a_lib::{
-    compiler::Translator,
+    compiler::{ByteCode, Translator},
     machine::{State, StepMode},
 };
 use log::{trace, warn};
@@ -14,7 +14,7 @@ use tui::{backend::CrosstermBackend, Terminal};
 
 use std::{
     io::{Stdout, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -69,14 +69,20 @@ pub struct Tui {
     measured_freq: f32,
     /// State for the notification area.
     notification_state: NotificationState,
+    /// Reject programs with assembler warnings (`--strict`).
+    strict: bool,
+    /// How many of the machine's supervision warnings were already shown.
+    shown_supervision_warnings: usize,
 }
 
 impl Tui {
     /// Creates a new Tui and shows it.
     pub fn new(args: &InteractiveArgs) -> Result<Self, Error> {
+        let strict = args.init.strict;
+        let mut notification_state = NotificationState::empty();
         let (machine, program_display_state) = if let Some(path) = args.program.as_ref() {
-            let program = helpers::read_asm_file(&path)?;
-            let bytecode = Translator::compile(&program);
+            let bytecode = compile_program(path, strict)?;
+            notification_state.current = assembler_warnings_notification(&bytecode);
             (
                 MachineState::new_with_program(&args.init, path, bytecode.clone()),
                 ProgramDisplayState::from_bytecode(&bytecode),
@@ -88,7 +94,6 @@ impl Tui {
         let input_field = InputState::new();
         let keybinding_state = KeybindingHelpState::init();
         let measured_freq = 0.0;
-        let notification_state = NotificationState::empty();
         Ok(Tui {
             machine,
             events,
@@ -97,6 +102,8 @@ impl Tui {
             program_display_state,
             measured_freq,
             notification_state,
+            strict,
+            shown_supervision_warnings: 0,
         })
     }
     /// Create a new TUI from the given command line arguments
@@ -316,6 +323,7 @@ impl Tui {
         false
     }
     fn maintain(&mut self) {
+        self.notify_about_supervision_warnings();
         // Update keybinding state to reflect machine state
         let continue_possible = self.machine.state() == State::Stopped;
         self.keybinding_state
@@ -330,17 +338,63 @@ impl Tui {
     }
     pub fn load_program<P: Into<PathBuf>>(&mut self, path: P) -> Result<(), Error> {
         let path = path.into();
-        let program = helpers::read_asm_file(&path)?;
-        let bytecode = Translator::compile(&program);
+        let bytecode = compile_program(&path, self.strict)?;
+        self.notification_state.current = assembler_warnings_notification(&bytecode);
         // Update the program display state
         self.program_display_state = ProgramDisplayState::from_bytecode(&bytecode);
         // Load the program into the machine
         self.machine.load_program(path, bytecode);
         Ok(())
     }
+    /// Show the supervision warnings the machine raised since the last call.
+    ///
+    /// A reset or a newly loaded program clears the machine's warnings, which
+    /// starts the count over.
+    fn notify_about_supervision_warnings(&mut self) {
+        let warnings = self.machine.supervision_warnings();
+        if warnings.len() < self.shown_supervision_warnings {
+            self.shown_supervision_warnings = 0;
+        }
+        let new = &warnings[self.shown_supervision_warnings..];
+        if new.is_empty() {
+            return;
+        }
+        let mut text = String::from("Warning! The real Minirechner would not stop here:\n");
+        for warning in new {
+            text.push_str(&format!("\n{}\n", warning));
+        }
+        self.shown_supervision_warnings = warnings.len();
+        // Keep a notification that is still open, like the load warnings.
+        self.notification_state.current = Some(match self.notification_state.current.take() {
+            Some(open) => format!("{}\n{}", open, text),
+            None => text,
+        });
+    }
     fn warn_about_failed_load(&mut self, error: Error) {
         warn!("Failed to run program: {}", error);
         let warning = format!("Failed to load program:\n\n{}", error);
         self.notification_state.current = Some(warning);
     }
+}
+
+/// Read and compile the program at `path`, rejecting warnings if `strict`.
+fn compile_program(path: &Path, strict: bool) -> Result<ByteCode, Error> {
+    let bytecode = Translator::compile(&helpers::read_asm_file(path)?);
+    if strict && !bytecode.warnings.is_empty() {
+        let warnings = bytecode.warnings.iter().map(ToString::to_string).collect();
+        return Err(Error::StrictWarnings(warnings));
+    }
+    Ok(bytecode)
+}
+
+/// A notification listing the assembler warnings of `bytecode`, if any.
+fn assembler_warnings_notification(bytecode: &ByteCode) -> Option<String> {
+    if bytecode.warnings.is_empty() {
+        return None;
+    }
+    let mut text = String::from("Warning! The program was loaded, but:\n");
+    for warning in &bytecode.warnings {
+        text.push_str(&format!("\n{}\n", warning));
+    }
+    Some(text)
 }

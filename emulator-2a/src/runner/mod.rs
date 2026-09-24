@@ -11,12 +11,15 @@ use std::{fmt, fs::read_to_string, path::Path};
 use crate::{
     args::{RunArgs, RunVerifySubcommand},
     error::Error,
+    helpers::{check_warnings, compile_source, print_warnings},
     record::Ao1Recorder,
 };
 
 pub fn execute_runner_with_args_and_print_results(args: &RunArgs) -> Result<(), Error> {
     trace!("Constructing Runner..");
     let program = read_to_string(&args.program)?;
+    // Refuse before running, rather than after, if --strict rejects it.
+    check_warnings(&compile_source(&program)?.warnings, args.init.strict)?;
     let config = RunnerConfigBuilder::default()
         .with_machine_config(args.init.clone().into())
         .with_max_cycles(args.cycles)
@@ -43,6 +46,7 @@ pub fn execute_runner_with_args_and_print_results(args: &RunArgs) -> Result<(), 
             Ok(())
         };
     print_run_results(args, &results);
+    print_warnings(results.machine.supervision_warnings());
     Ok(status?)
 }
 
@@ -81,6 +85,10 @@ fn print_run_results(args: &RunArgs, res: &RunResults) {
         "         FF: {}",
         hl_if_not(&res.machine.bus().output_ff(), &0)
     );
+    let warnings = res.assembler_warnings.len() + res.machine.supervision_warnings().len();
+    if warnings > 0 {
+        println!("Warnings: {}", warnings.to_string().bright_yellow());
+    }
     println!()
 }
 

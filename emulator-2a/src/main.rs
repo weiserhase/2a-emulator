@@ -352,7 +352,7 @@ fn run_runner(args: &RunArgs) -> Result<(), Error> {
 }
 
 fn run_verification(args: &VerifyArgs) -> Result<(), Error> {
-    helpers::load_and_verify_source_file(&args.program)
+    helpers::load_and_verify_source_file(&args.program, args.strict)
 }
 
 #[cfg(feature = "interactive-tui")]

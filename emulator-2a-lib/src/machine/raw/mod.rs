@@ -4,6 +4,8 @@ use log::{trace, warn};
 #[cfg(test)]
 use proptest_derive::Arbitrary;
 
+use std::{fmt, mem};
+
 mod signals;
 
 use super::{
@@ -42,6 +44,63 @@ pub enum State {
     Running,
 }
 
+/// A limit the emulator supervises although the Minirechner 2a does not.
+///
+/// The hardware only halts when the PC or the SP points into the I/O area at
+/// `0xF0` and above (see `reg8x8` in the schematics). The limits from
+/// `*PROGRAMSIZE` and `*STACKSIZE` are checked by the emulator alone. They only
+/// halt the machine in strict mode, see [`RawMachine::set_strict_supervision`].
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SupervisionWarning {
+    /// The PC went past the end of the program given by `*PROGRAMSIZE`.
+    ProgramCounterBeyondProgram {
+        /// The offending program counter.
+        pc: u8,
+        /// The largest program counter allowed by `*PROGRAMSIZE`.
+        programsize: u8,
+    },
+    /// The SP went below the stack area reserved by `*STACKSIZE`.
+    StackPointerBelowStack {
+        /// The offending stack pointer.
+        sp: u8,
+        /// The configured stack size.
+        stacksize: Stacksize,
+    },
+    /// The SP points into the program, so a push overwrites code or data.
+    StackPointerInProgram {
+        /// The offending stack pointer.
+        sp: u8,
+        /// The program occupies the addresses below this one.
+        programsize: u8,
+    },
+}
+
+impl fmt::Display for SupervisionWarning {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            SupervisionWarning::ProgramCounterBeyondProgram { pc, programsize } => write!(
+                f,
+                "The PC (0x{:02X}) went past the program size (0x{:02X}). \
+                 The real Minirechner does not check this.",
+                pc, programsize
+            ),
+            SupervisionWarning::StackPointerBelowStack { sp, stacksize } => write!(
+                f,
+                "The SP (0x{:02X}) went below the stack of {} bytes set by '*STACKSIZE'. \
+                 The real Minirechner does not check this.",
+                sp, stacksize
+            ),
+            SupervisionWarning::StackPointerInProgram { sp, programsize } => write!(
+                f,
+                "The SP (0x{:02X}) points into the program at 0x00 to 0x{:02X}, \
+                 so the stack overwrites it. The real Minirechner does not check this.",
+                sp,
+                programsize.saturating_sub(1)
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawMachine {
     /// Keeping track of the address and content of the microprogram ram.
@@ -70,6 +129,10 @@ pub struct RawMachine {
     stacksize: Stacksize,
     /// Programsize, for program counter supervision.
     programsize: Programsize,
+    /// Halt on a [`SupervisionWarning`] instead of only reporting it.
+    strict_supervision: bool,
+    /// The supervision warnings since the last reset, one of each kind.
+    supervision_warnings: Vec<SupervisionWarning>,
     /// Bus content from last cycle
     last_bus_read: u8,
 }
@@ -135,6 +198,8 @@ impl RawMachine {
             alu_output,
             stacksize,
             programsize,
+            strict_supervision: false,
+            supervision_warnings: Vec::new(),
             last_bus_read,
         }
     }
@@ -177,6 +242,23 @@ impl RawMachine {
     /// Set the maximum allowed program counter value.
     pub fn set_programsize(&mut self, programsize: Programsize) {
         self.programsize = programsize
+    }
+
+    /// Does a [`SupervisionWarning`] halt the machine?
+    pub const fn strict_supervision(&self) -> bool {
+        self.strict_supervision
+    }
+
+    /// Halt the machine on a [`SupervisionWarning`], like older versions of the
+    /// emulator did, instead of only reporting it. Off by default, because the
+    /// real Minirechner does not halt there.
+    pub fn set_strict_supervision(&mut self, strict: bool) {
+        self.strict_supervision = strict
+    }
+
+    /// The [`SupervisionWarning`]s since the last reset, the first of each kind.
+    pub fn supervision_warnings(&self) -> &[SupervisionWarning] {
+        &self.supervision_warnings
     }
 
     /// Trigger a key edge interrupt.
@@ -239,6 +321,7 @@ impl RawMachine {
     ///  - The UCR
     ///  - Pending interrupts (both edge and level)
     ///  - The machine state back to Running
+    ///  - The supervision warnings
     pub fn cpu_reset(&mut self) {
         self.microprogram_ram.reset();
         self.register.reset();
@@ -251,6 +334,7 @@ impl RawMachine {
         self.pending_wait_for_memory = None;
         self.alu_output = AluOutput::default();
         self.last_bus_read = 0;
+        self.supervision_warnings.clear();
         self.bus.cpu_reset();
     }
 
@@ -293,12 +377,16 @@ impl RawMachine {
         trace!("");
     }
 
-    /// Check the stackpointer.
+    /// Check the stackpointer the way the hardware does: it must not point
+    /// into the I/O area at `0xF0` and above.
     pub fn is_stackpointer_valid(&self) -> bool {
+        *self.register.get(RegisterNumber::R5) < 0xF0
+    }
+
+    /// Check the stackpointer against `*STACKSIZE`, which only the emulator
+    /// supervises: it must not enter the area right below the stack.
+    pub fn is_stackpointer_within_stacksize(&self) -> bool {
         let sp = *self.register.get(RegisterNumber::R5);
-        if sp >= 0xF0 {
-            return false;
-        }
         match self.stacksize {
             Stacksize::_0 => true,
             Stacksize::_16 => sp <= 0xD0 || sp >= 0xDF,
@@ -309,8 +397,25 @@ impl RawMachine {
         }
     }
 
-    /// Check the program counter (PC).
+    /// Does the stackpointer point into the program, as far as `*PROGRAMSIZE`
+    /// tells? Only the emulator supervises this.
+    pub fn is_stackpointer_in_program(&self) -> bool {
+        let sp = *self.register.get(RegisterNumber::R5);
+        match self.programsize {
+            Programsize::Size(n) => sp < n,
+            _ => false,
+        }
+    }
+
+    /// Check the program counter (PC) the way the hardware does: it must not
+    /// point into the I/O area at `0xF0` and above.
     pub fn is_program_counter_valid(&self) -> bool {
+        *self.register.get(RegisterNumber::R3) < 0xF0
+    }
+
+    /// Check the program counter (PC) against `*PROGRAMSIZE`, which only the
+    /// emulator supervises.
+    pub fn is_program_counter_within_programsize(&self) -> bool {
         let pc = *self.register.get(RegisterNumber::R3);
         if let Programsize::Size(ref n) = &self.programsize {
             // XXX: How exactly does the original compare these values?
@@ -355,8 +460,54 @@ impl RawMachine {
                 warn!("Program counter became invalid");
                 self.state = State::ErrorStopped;
             }
+            self.check_emulator_limits(register);
         }
         MachineAfterRegWrite(self)
+    }
+
+    /// Check the limits the hardware ignores, after `written` was written.
+    fn check_emulator_limits(&mut self, written: RegisterNumber) {
+        if written == RegisterNumber::R5 && self.is_stackpointer_in_program() {
+            let programsize = match self.programsize {
+                Programsize::Size(n) => n,
+                _ => 0,
+            };
+            self.report(SupervisionWarning::StackPointerInProgram {
+                sp: *self.register.get(RegisterNumber::R5),
+                programsize,
+            });
+        }
+        if !self.is_stackpointer_within_stacksize() {
+            self.report(SupervisionWarning::StackPointerBelowStack {
+                sp: *self.register.get(RegisterNumber::R5),
+                stacksize: self.stacksize,
+            });
+        }
+        if !self.is_program_counter_within_programsize() {
+            let programsize = match self.programsize {
+                Programsize::Size(n) => n,
+                _ => 0,
+            };
+            self.report(SupervisionWarning::ProgramCounterBeyondProgram {
+                pc: *self.register.get(RegisterNumber::R3),
+                programsize,
+            });
+        }
+    }
+
+    /// Record `warning` once per kind, and halt in strict mode.
+    fn report(&mut self, warning: SupervisionWarning) {
+        let known = self
+            .supervision_warnings
+            .iter()
+            .any(|w| mem::discriminant(w) == mem::discriminant(&warning));
+        if !known {
+            warn!("{}", warning);
+            self.supervision_warnings.push(warning);
+        }
+        if self.strict_supervision {
+            self.state = State::ErrorStopped;
+        }
     }
 }
 
@@ -530,6 +681,7 @@ mod tests {
                 alu_output in any::<AluOutput>(),
                 stacksize in any::<Stacksize>(),
                 programsize in any::<Programsize>(),
+                strict_supervision in any::<bool>(),
                 last_bus_read in any::<u8>(),
             ) -> Self {
                 RawMachine {
@@ -546,6 +698,8 @@ mod tests {
                     alu_output,
                     stacksize,
                     programsize,
+                    strict_supervision,
+                    supervision_warnings: Vec::new(),
                     last_bus_read
                 }
             }

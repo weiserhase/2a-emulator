@@ -166,8 +166,9 @@ pub mod prelude {
         CaseReport, Counts, Matcher, Probe, Program, Report, Retention, RunOutcome, Schedule,
         Stimulus, StopReason, TestBench, TestCase, Value,
     };
+    pub use crate::compiler::AssemblerWarning;
     pub use crate::machine::{
-        Flags, InputRegister, MachineConfig, RegisterNumber, SquareWave, State, StepMode, UioPin,
-        DAICR, DAISR, DASR, DEFAULT_CLOCK_FREQUENCY, MISR,
+        Flags, InputRegister, MachineConfig, RegisterNumber, SquareWave, State, StepMode,
+        SupervisionWarning, UioPin, DAICR, DAISR, DASR, DEFAULT_CLOCK_FREQUENCY, MISR,
     };
 }

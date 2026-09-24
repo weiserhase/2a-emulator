@@ -111,6 +111,20 @@ impl Stacksize {
     pub const fn default() -> Self {
         DEFAULT_STACKSIZE
     }
+    /// Lowest address the stack may write to, for a stack that starts at
+    /// `LDSP 0xEF`. This matches the supervision in
+    /// `RawMachine::is_stackpointer_valid`.
+    ///
+    /// `None` if the stack is not limited (`0`) or the setting is kept (`NOSET`).
+    pub const fn lowest_address(&self) -> Option<u8> {
+        match self {
+            Stacksize::_16 => Some(0xDF),
+            Stacksize::_32 => Some(0xCF),
+            Stacksize::_48 => Some(0xBF),
+            Stacksize::_64 => Some(0xAF),
+            Stacksize::_0 | Stacksize::NotSet => None,
+        }
+    }
 }
 
 impl Programsize {

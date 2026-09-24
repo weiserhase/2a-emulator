@@ -31,6 +31,9 @@ pub enum Error {
     /// Verification of a run failed. The first field is an explanation.
     #[error("Verification failed: {_0}")]
     RunVerification(#[from] VerificationError),
+    /// The program has warnings, and --strict turns them into errors.
+    #[error("Rejected because of --strict:\n{}", .0.join("\n"))]
+    StrictWarnings(Vec<String>),
     /// The CSV file for a recording could not be written.
     #[error("The recording could not be written:\n{_0}")]
     Recording(#[source] IOError),

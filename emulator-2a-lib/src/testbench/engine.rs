@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::machine::{Machine, State};
+use crate::{
+    compiler::AssemblerWarning,
+    machine::{Machine, State, SupervisionWarning},
+};
 
 use super::{case::ResolvedCase, program::ProgramError, stop::StopReason};
 
@@ -28,12 +31,19 @@ pub struct RunOutcome {
     pub stop_reason: StopReason,
     /// How long the emulation itself took, excluding compilation.
     pub duration: Duration,
+    /// Problems the program assembled despite.
+    pub assembler_warnings: Vec<AssemblerWarning>,
 }
 
 impl RunOutcome {
     /// The state the machine ended in.
     pub fn state(&self) -> State {
         self.machine.state()
+    }
+
+    /// Limits the program broke that only the emulator supervises.
+    pub fn supervision_warnings(&self) -> &[SupervisionWarning] {
+        self.machine.supervision_warnings()
     }
 }
 
@@ -45,6 +55,7 @@ impl RunOutcome {
 /// not — so there is nothing to copy anyway.
 pub(crate) fn execute(case: &ResolvedCase) -> Result<RunOutcome, Arc<ProgramError>> {
     let bytecode = case.program.compiled()?.clone();
+    let assembler_warnings = bytecode.warnings.clone();
 
     // `new_with_program` loads *then* applies the configuration. Building with
     // `new` and calling `load` afterwards would look equivalent and silently
@@ -86,5 +97,6 @@ pub(crate) fn execute(case: &ResolvedCase) -> Result<RunOutcome, Arc<ProgramErro
         cycles,
         stop_reason,
         duration: started.elapsed(),
+        assembler_warnings,
     })
 }

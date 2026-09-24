@@ -304,11 +304,20 @@ fn setting_programsize_works() {
     assert_eq!(bytes.programsize, Programsize::Size(1));
 }
 
+/// A machine that halts on the limits only the emulator supervises.
+fn strict() -> MachineConfig {
+    MachineConfig {
+        strict_supervision: true,
+        ..MachineConfig::default()
+    }
+}
+
 #[test]
 fn program_counter_supervision_works_for_default_programsize() {
     run! {
         path = "../testing/programs/18-programsize-auto.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(1_000);
+        config = RunnerConfigBuilder::default()
+            .with_machine_config(strict()).with_max_cycles(1_000);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped);
     }
@@ -318,26 +327,27 @@ fn program_counter_supervision_works_for_default_programsize() {
 fn program_counter_supervision_works_for_set_programsize() {
     run! {
         path = "../testing/programs/19-programsize-set.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(1_000);
+        config = RunnerConfigBuilder::default()
+            .with_machine_config(strict()).with_max_cycles(1_000);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped);
     }
 }
 
 #[test]
-fn program_counter_supervision_works_for_value_of_zero() {
-    // Running for 720 cycles is fine
+fn program_counter_halts_when_it_reaches_the_io_area() {
+    // A NOP slide through all 240 bytes of RAM. Fetching the NOP at 0xEF moves
+    // the PC to 0xF0, into the I/O area, which halts the hardware right away.
+    // This is the hardware's own check, so it needs no strict mode.
     run! {
         path = "../testing/programs/20-programsize-zero.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(720);
+        config = RunnerConfigBuilder::default().with_max_cycles(719);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::Running);
     }
-    // Anything above should cause an error
-    // XXX: 722 is probably one cycle too many, see issue #42.
     run! {
         path = "../testing/programs/20-programsize-zero.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(722);
+        config = RunnerConfigBuilder::default().with_max_cycles(720);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped);
     }
@@ -347,7 +357,8 @@ fn program_counter_supervision_works_for_value_of_zero() {
 fn stacksize_default_limit_works() {
     run! {
         path = "../testing/programs/01-stacksize-16.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(1_000);
+        config = RunnerConfigBuilder::default()
+            .with_machine_config(strict()).with_max_cycles(1_000);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped)
             .expect_output_ff(16);
@@ -358,7 +369,8 @@ fn stacksize_default_limit_works() {
 fn stacksize_limit_no_set_works() {
     run! {
         path = "../testing/programs/06-stacksize-noset.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(1_000);
+        config = RunnerConfigBuilder::default()
+            .with_machine_config(strict()).with_max_cycles(1_000);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped)
             .expect_output_ff(16);
@@ -369,7 +381,8 @@ fn stacksize_limit_no_set_works() {
 fn stacksize_limit_32_works() {
     run! {
         path = "../testing/programs/02-stacksize-32.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(1_000);
+        config = RunnerConfigBuilder::default()
+            .with_machine_config(strict()).with_max_cycles(1_000);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped)
             .expect_output_ff(32);
@@ -380,7 +393,8 @@ fn stacksize_limit_32_works() {
 fn stacksize_limit_48_works() {
     run! {
         path = "../testing/programs/03-stacksize-48.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(10_000);
+        config = RunnerConfigBuilder::default()
+            .with_machine_config(strict()).with_max_cycles(10_000);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped)
             .expect_output_ff(48);
@@ -391,7 +405,8 @@ fn stacksize_limit_48_works() {
 fn stacksize_limit_64_works() {
     run! {
         path = "../testing/programs/04-stacksize-64.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(10_000);
+        config = RunnerConfigBuilder::default()
+            .with_machine_config(strict()).with_max_cycles(10_000);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped)
             .expect_output_ff(64);

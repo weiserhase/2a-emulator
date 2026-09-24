@@ -10,7 +10,10 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use colored::Colorize;
 
-use crate::machine::{StepMode, UioPin};
+use crate::{
+    compiler::AssemblerWarning,
+    machine::{StepMode, SupervisionWarning, UioPin},
+};
 
 use super::{
     bench::{Defaults, Retention},
@@ -80,6 +83,10 @@ pub struct CaseReport {
     pub outcome: Option<RunOutcome>,
     /// Diagnostics that are not failures but usually explain one.
     pub notes: Vec<String>,
+    /// Problems the program assembled despite.
+    pub assembler_warnings: Vec<AssemblerWarning>,
+    /// Limits the program broke that only the emulator supervises.
+    pub supervision_warnings: Vec<SupervisionWarning>,
     /// Whether cycles are clock edges or assembly instructions.
     pub step_mode: StepMode,
 }
@@ -133,6 +140,12 @@ impl fmt::Display for CaseReport {
         }
         for assertion in self.failures() {
             assertion.write_to(f)?;
+        }
+        for warning in &self.assembler_warnings {
+            writeln!(f, "        {} {warning}", "warning:".yellow())?;
+        }
+        for warning in &self.supervision_warnings {
+            writeln!(f, "        {} {warning}", "warning:".yellow())?;
         }
         for note in &self.notes {
             writeln!(f, "        {} {note}", "note:".yellow())?;
@@ -319,6 +332,8 @@ pub(crate) fn run_case(case: &TestCase, defaults: Option<&Defaults>) -> CaseRepo
         .map(note_for_output_pin)
         .collect();
 
+    let assembler_warnings = outcome.assembler_warnings.clone();
+    let supervision_warnings = outcome.supervision_warnings().to_vec();
     let passed = assertions.iter().all(|a| a.passed);
     CaseReport {
         name: case.name.clone(),
@@ -333,6 +348,8 @@ pub(crate) fn run_case(case: &TestCase, defaults: Option<&Defaults>) -> CaseRepo
             _ => None,
         },
         notes,
+        assembler_warnings,
+        supervision_warnings,
         step_mode,
     }
 }
@@ -352,6 +369,8 @@ fn errored(case: &TestCase, error: Arc<ProgramError>) -> CaseReport {
         assertions: Vec::new(),
         outcome: None,
         notes: Vec::new(),
+        assembler_warnings: Vec::new(),
+        supervision_warnings: Vec::new(),
         step_mode: StepMode::Real,
     }
 }

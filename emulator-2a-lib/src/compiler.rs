@@ -56,6 +56,39 @@ pub struct ByteCode {
     pub stacksize: Stacksize,
     /// Programsize for limiting.
     pub programsize: Programsize,
+    /// Problems the program assembles despite.
+    pub warnings: Vec<AssemblerWarning>,
+}
+
+/// A problem in a program that assembles nonetheless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssemblerWarning {
+    /// Code or data lies in the area that `*STACKSIZE` reserves for the stack,
+    /// so a stack starting at `LDSP 0xEF` would overwrite it.
+    ProgramInStackArea {
+        /// Address of the last byte of the program.
+        last_address: u8,
+        /// Lowest address the stack may write to.
+        stack_bottom: u8,
+    },
+}
+
+impl fmt::Display for AssemblerWarning {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            AssemblerWarning::ProgramInStackArea {
+                last_address,
+                stack_bottom,
+            } => write!(
+                f,
+                "The program reaches into the stack area: its last byte is at 0x{:02X}, \
+                 but the stack may use 0x{:02X} to 0xEE and would overwrite it. \
+                 Move code and data below 0x{:02X}, choose a smaller '*STACKSIZE', \
+                 or use '*STACKSIZE 0' if the program does not use the stack.",
+                last_address, stack_bottom, stack_bottom
+            ),
+        }
+    }
 }
 
 /// Translator for [`Asm`] -> [`ByteCode`]
@@ -268,11 +301,31 @@ impl Translator {
             .collect();
         let stacksize = self.stacksize;
         let programsize = self.programsize;
-        ByteCode {
+        let mut bytecode = ByteCode {
             lines,
             stacksize,
             programsize,
+            warnings: vec![],
+        };
+        bytecode.warnings = check_stack_area(&bytecode);
+        bytecode
+    }
+}
+
+/// Warn if code or data lies in the area `*STACKSIZE` reserves for the stack.
+///
+/// The stack starts at `LDSP 0xEF` and may grow down to
+/// [`Stacksize::lowest_address`]. `.ORG` gaps and `.BYTE` count as program.
+fn check_stack_area(bytecode: &ByteCode) -> Vec<AssemblerWarning> {
+    let end = bytecode.bytes().count();
+    match bytecode.stacksize.lowest_address() {
+        Some(stack_bottom) if end > stack_bottom as usize => {
+            vec![AssemblerWarning::ProgramInStackArea {
+                last_address: (end - 1) as u8,
+                stack_bottom,
+            }]
         }
+        _ => vec![],
     }
 }
 

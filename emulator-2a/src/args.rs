@@ -220,6 +220,12 @@ pub struct VerifyArgs {
     /// The program will be verified before execution.
     #[arg(value_name = "PROGRAM")]
     pub program: PathBuf,
+    /// Reject the program if the assembler has warnings.
+    ///
+    /// The only assembler warning so far is a program that reaches into the
+    /// area *STACKSIZE reserves for the stack. See `run --strict`.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 #[derive(Debug, Default, ClapArgs)]
@@ -322,6 +328,16 @@ pub struct InitialMachineConfiguration {
     /// This is the main way of inputing data into the program.
     #[arg(long, value_name = "BYTE", default_value = "0", value_parser = parse_u8_auto_radix)]
     pub ff: u8,
+    /// Treat the emulator's own supervision as errors.
+    ///
+    /// The real Minirechner only halts when the PC or the stack pointer points
+    /// into the I/O area at 0xF0 and above. The emulator additionally checks
+    /// the limits of *PROGRAMSIZE and *STACKSIZE, whether the stack runs into
+    /// the program, and whether the program reaches into the stack area. By
+    /// default these are only warnings. With --strict, the program is rejected
+    /// and the machine halts with an error instead.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 impl From<InitialMachineConfiguration> for MachineConfig {
@@ -340,6 +356,7 @@ impl From<InitialMachineConfiguration> for MachineConfig {
             universal_input_output1: init.uio1,
             universal_input_output2: init.uio2,
             universal_input_output3: init.uio3,
+            strict_supervision: init.strict,
         }
     }
 }

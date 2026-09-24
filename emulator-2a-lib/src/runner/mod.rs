@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    compiler::{ByteCode, Translator},
+    compiler::{AssemblerWarning, ByteCode, Translator},
     machine::{Machine, MachineConfig, State, UioPin},
     parser::{AsmParser, ParserError},
     testbench::{Program, Schedule, Stimulus, TestCase},
@@ -67,6 +67,12 @@ pub struct RunResults<'a> {
     /// the value the DAC held before the run started, and the last is the value
     /// it was left with.
     pub ao1_trace: Vec<(usize, u8)>,
+    /// Problems the program assembled despite.
+    ///
+    /// Problems found while running are in
+    /// [`RawMachine::supervision_warnings`](crate::machine::RawMachine::supervision_warnings)
+    /// of [`RunResults::machine`].
+    pub assembler_warnings: Vec<AssemblerWarning>,
     /// Prevent the manual creation of this struct for the purpose of extension
     _phantom: PhantomData<u8>,
 }
@@ -130,6 +136,7 @@ impl<'a> RunnerConfig<'a> {
         // the testbench catches; this path deliberately does not.
         let parsed = AsmParser::parse(self.program)?;
         let bytecode = Translator::compile(&parsed);
+        let assembler_warnings = bytecode.warnings.clone();
 
         let mut case = self.as_test_case(bytecode);
         let trace = Arc::new(Mutex::new(Vec::new()));
@@ -154,6 +161,7 @@ impl<'a> RunnerConfig<'a> {
             emulated_cycles: outcome.cycles,
             machine: outcome.machine,
             ao1_trace,
+            assembler_warnings,
             _phantom: PhantomData,
         })
     }
