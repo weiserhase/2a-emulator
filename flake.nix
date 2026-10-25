@@ -60,7 +60,7 @@
         treefmt.projectRootFile = "flake.nix";
         # The RAM content has syntax issues
         treefmt.settings.global.excludes = [
-          "./emulator-2a-lib/src/machine/microprogram_ram_content.rs"
+          "emulator-2a-lib/src/machine/microprogram_ram_content.rs"
         ];
         treefmt.programs = {
           rustfmt.enable = true;
