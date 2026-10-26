@@ -124,12 +124,16 @@ test:nightly:
 
 build:linux:
   extends: .build
+  # Statically linked against musl: a glibc build only runs on systems with at
+  # least the glibc of the build image ("GLIBC_2.xx not found"), this one runs
+  # on any x86_64 Linux. None of the dependencies link a C library.
   script:
-    - cargo build --locked --release
+    - rustup target add x86_64-unknown-linux-musl
+    - cargo build --locked --release --target x86_64-unknown-linux-musl
     - mkdir -p binaries
-    - cp target/release/2a-emulator binaries/2a-emulator-x86_64-pc-linux-gnu
+    - cp target/x86_64-unknown-linux-musl/release/2a-emulator binaries/2a-emulator-x86_64-unknown-linux-musl
   artifacts:
-    name: 2a-emulator-x86_64-pc-linux-gnu
+    name: 2a-emulator-x86_64-unknown-linux-musl
 
 build:windows:
   extends: .build

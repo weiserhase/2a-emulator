@@ -15,7 +15,7 @@ set -euo pipefail
 GITLAB=${GITLAB_URL:-https://es-git.cs.uni-tuebingen.de}
 PROJECT=${GITLAB_PROJECT:-es/lehre/pmc/2a-emulator}
 JOB=build:linux
-FILE=binaries/2a-emulator-x86_64-pc-linux-gnu
+FILE=binaries/2a-emulator-x86_64-unknown-linux-musl
 TOKEN=${GITLAB_TOKEN:-}
 REF=main
 
