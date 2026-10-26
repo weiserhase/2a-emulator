@@ -57,6 +57,8 @@ nix:check:
       cores = 0
       http-connections = 128
   script:
+    # nproc shows the host's CPUs, cpu.max the container's limit ("max" = none)
+    - 'echo "CPUs: $(nproc), limit: $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo unknown), load: $(cut -d" " -f1-3 /proc/loadavg)"'
     - |
       if [ -n "$CACHIX_AUTH_TOKEN" ]; then
         nix shell --inputs-from . nixpkgs#cachix --command sh -c '
