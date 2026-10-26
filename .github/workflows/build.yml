@@ -1,0 +1,64 @@
+# Release binaries as artifacts, and a GitHub release with them for every tag. Built with cargo, not Nix, because the Nix
+# binary links against /nix/store.
+name: Build
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "*"
+  schedule:
+    - cron: "0 0 * * 0"
+  workflow_dispatch:
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: 2a-emulator
+            artifact: 2a-emulator-x86_64-pc-linux-gnu
+          - os: windows-latest
+            bin: 2a-emulator.exe
+            artifact: 2a-emulator-x86_64-pc-windows-msvc.exe
+          - os: macos-latest
+            bin: 2a-emulator
+            artifact: 2a-emulator-aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release
+      - run: mkdir binaries && cp target/release/${{ matrix.bin }} binaries/${{ matrix.artifact }}
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: binaries/${{ matrix.artifact }}
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: binaries
+          merge-multiple: true
+      - name: Create release
+        working-directory: binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -- * > SHA256SUMS
+          # Keep the release of a re-run workflow, only replace the files
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG"
+          gh release upload "$TAG" --clobber -- *

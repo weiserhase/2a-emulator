@@ -1,24 +1,31 @@
-# GitLab CI mirroring the GitHub Actions workflows in .github/workflows/:
+# GitLab CI, kept in line with the GitHub Actions workflows in .github/workflows/.
 #
-#   cargo-test.yml      -> test:stable, test:nightly
-#   cargo-build.yml     -> build:linux, build:windows (macOS: see note below)
-#   verify-makefile.yml -> verify:readme
-#   cachix.yml          -> nix:flake
+#   nix:check      every pipeline: `nix flake check`, i.e. the package, clippy,
+#                  tests (all/no default features), rustfmt/alejandra and the
+#                  README check. All of them are defined in flake.nix, so
+#                  `nix flake check` runs exactly the same locally.
+#   test:nightly   MRs and main/develop: tests on the nightly toolchain, may fail
+#   build:linux    tags, main and schedule: release binaries as artifacts, built
+#   build:windows  with cargo (the Nix binary links against /nix/store)
+#   release        tags: a GitLab release with the binaries and SHA256SUMS, see
+#                  scripts/gitlab-release.sh. Needs the package registry
+#                  (Settings > General > Visibility).
 #
-# Assumes Linux Docker runners. Windows binaries are cross-compiled with
-# mingw-w64 (x86_64-pc-windows-gnu instead of -msvc). macOS cannot be built on
-# Linux runners, so that job has no counterpart here.
+# scripts/download-emulator.sh fetches the binary of a tag or branch via
+#   .../jobs/artifacts/<ref>/raw/binaries/<file>?job=build:linux
+# so keep the job name and the artifact path.
 #
-# The build jobs also run on a schedule like GitHub's weekly cron. Create the
-# schedule under CI/CD > Schedules in the GitLab project (e.g. "0 0 * * 0").
+# The build jobs also run on a schedule. Create the schedule under
+# CI/CD > Schedules in the GitLab project (e.g. "0 0 * * 0").
 #
-# Optional CI/CD variable: CACHIX_AUTH_TOKEN (masked) to push nix results to the
-# 2a-emulator Cachix cache like the GitHub workflow does.
+# Optional CI/CD variable: CACHIX_AUTH_TOKEN (masked) to push all build results,
+# including the compiled dependencies, to the Cachix cache $CACHIX_CACHE. Later
+# pipelines then only compile the workspace crates.
 
 stages:
-  - test
+  - check
   - build
-  - verify
+  - release
 
 workflow:
   rules:
@@ -34,65 +41,78 @@ workflow:
 default:
   interruptible: true
 
-variables:
-  CARGO_HOME: $CI_PROJECT_DIR/.cargo
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  GIT_DEPTH: "50"
+# ---------------------------------------------------------------------------
+# Nix
+# ---------------------------------------------------------------------------
+nix:check:
+  stage: check
+  image: nixos/nix:2.35.4
+  needs: []
+  variables:
+    CACHIX_CACHE: 2a-emulator
+    # max-jobs defaults to 1, which builds the derivations one after another
+    NIX_CONFIG: |
+      experimental-features = nix-command flakes
+      max-jobs = auto
+      cores = 0
+      http-connections = 128
+  script:
+    - |
+      if [ -n "$CACHIX_AUTH_TOKEN" ]; then
+        nix shell --inputs-from . nixpkgs#cachix --command sh -c '
+          cachix use "$CACHIX_CACHE" &&
+          cachix watch-exec "$CACHIX_CACHE" -- nix flake check -L --keep-going'
+      else
+        nix flake check -L --keep-going
+      fi
 
-# Shared cargo setup: per-job cache of the registry and the target directory.
-.rust:
+# ---------------------------------------------------------------------------
+# Cargo
+# ---------------------------------------------------------------------------
+.cargo:
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: "0"
+  # Only the downloaded crates: compiling from scratch is faster than zipping
+  # and unzipping a target directory of several hundred MB.
   cache:
-    key: $CI_JOB_NAME
+    key:
+      prefix: cargo
+      files:
+        - Cargo.lock
     paths:
-      - .cargo/bin
       - .cargo/registry/index
       - .cargo/registry/cache
       - .cargo/git/db
-      - target
   before_script:
     - rustc --version
     - cargo --version
 
-# ---------------------------------------------------------------------------
-# cargo-test.yml
-# GitHub: push to main/develop and PRs to main, matrix over stable and nightly.
-# ---------------------------------------------------------------------------
-.test:
-  extends: .rust
-  stage: test
+test:nightly:
+  extends: .cargo
+  stage: check
+  image: rustlang/rust:nightly
+  needs: []
+  # Stable is tested by nix:check, a nightly regression should not block MRs
+  allow_failure: true
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_BRANCH == "develop"
   script:
-    - rustup component add rustfmt clippy
-    - cargo clippy --all-features --all-targets -- -W warnings
-    - cargo test --all-features
+    - rustup component add clippy
+    - cargo clippy --locked --all-features --all-targets -- -W warnings
+    - cargo test --locked --all-features
     # XXX: These are only split because --no-default-features fails on stable
-    - cargo test --no-default-features --manifest-path emulator-2a/Cargo.toml
-    - cargo test --no-default-features --manifest-path emulator-2a-lib/Cargo.toml
-    - cargo fmt --all -- --check
+    - cargo test --locked --no-default-features --manifest-path emulator-2a/Cargo.toml
+    - cargo test --locked --no-default-features --manifest-path emulator-2a-lib/Cargo.toml
 
-test:stable:
-  extends: .test
-  image: rust:latest
-
-test:nightly:
-  extends: .test
-  image: rustlang/rust:nightly
-
-# ---------------------------------------------------------------------------
-# cargo-build.yml
-# GitHub: push to main and weekly schedule, nightly toolchain, release build,
-# binary uploaded as an artifact. Additionally runs on tags here, so that
-# scripts/download-emulator.sh can fetch the binary of a release tag:
-#   .../jobs/artifacts/<tag>/raw/binaries/<file>?job=build:linux
-# ---------------------------------------------------------------------------
 .build:
-  extends: .rust
+  extends: .cargo
   stage: build
-  image: rustlang/rust:nightly
+  image: rust:1
+  needs: [nix:check]
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -105,7 +125,7 @@ test:nightly:
 build:linux:
   extends: .build
   script:
-    - cargo build --release
+    - cargo build --locked --release
     - mkdir -p binaries
     - cp target/release/2a-emulator binaries/2a-emulator-x86_64-pc-linux-gnu
   artifacts:
@@ -113,63 +133,33 @@ build:linux:
 
 build:windows:
   extends: .build
-  # Cross-compiled with the GNU toolchain; GitHub used the MSVC toolchain on a
-  # Windows runner. Not blocking the pipeline until it has proven to work.
+  # Cross-compiled with the GNU toolchain, GitHub builds with MSVC on Windows.
+  # Not blocking the pipeline until it has proven to work.
   allow_failure: true
   script:
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends mingw-w64
     - rustup target add x86_64-pc-windows-gnu
-    - cargo build --release --target x86_64-pc-windows-gnu
+    - cargo build --locked --release --target x86_64-pc-windows-gnu
     - mkdir -p binaries
     - cp target/x86_64-pc-windows-gnu/release/2a-emulator.exe binaries/2a-emulator-x86_64-pc-windows-gnu.exe
   artifacts:
     name: 2a-emulator-x86_64-pc-windows-gnu.exe
 
 # ---------------------------------------------------------------------------
-# verify-makefile.yml
-# GitHub: push to main and PRs to main, only when the README sources change.
-# Regenerates README.md with cargo-readme and fails if it differs.
+# Release
 # ---------------------------------------------------------------------------
-verify:readme:
-  extends: .rust
-  stage: verify
-  image: rustlang/rust:nightly
-  needs: []
+release:
+  stage: release
+  image: alpine:3
+  # build:windows may fail, the release then has no Windows binary
+  needs: [build:linux, build:windows]
+  interruptible: false
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes:
-        - README.md
-        - README.tpl
-        - emulator-2a/src/main.rs
-        - emulator-2a/Cargo.toml
-  script:
-    - command -v cargo-readme || cargo install cargo-readme
-    - cargo readme -r emulator-2a --output ../README.md --template ../README.tpl
-    # This will verify that cargo readme did not do anything
-    # If it did, the CI should fail, because the README is outdated
-    - git diff --exit-code
-
-# ---------------------------------------------------------------------------
-# cachix.yml
-# GitHub: every push and PR, on Linux and macOS. Here Linux only.
-# ---------------------------------------------------------------------------
-nix:flake:
-  stage: test
-  image: nixos/nix:latest
-  needs: []
+    - if: $CI_COMMIT_TAG
   variables:
-    NIX_CONFIG: "experimental-features = nix-command flakes"
-  before_script:
-    - nix-env -iA nixpkgs.cachix
-    - cachix use 2a-emulator
+    # For the commits since the previous tag
+    GIT_DEPTH: 0
   script:
-    - nix flake check -L
-    - nix build -L
-    - nix flake archive -L
-    - |
-      if [ -n "$CACHIX_AUTH_TOKEN" ]; then
-        cachix push 2a-emulator ./result
-      else
-        echo "CACHIX_AUTH_TOKEN not set, skipping cachix push"
-      fi
+    - apk add --no-cache curl git jq
+    - scripts/gitlab-release.sh

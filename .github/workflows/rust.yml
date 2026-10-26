@@ -1,0 +1,41 @@
+# Tests that `nix flake check` does not cover: Windows and the nightly toolchain.
+name: Rust
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rust: stable
+          - os: ubuntu-latest
+            rust: nightly
+    runs-on: ${{ matrix.os }}
+    # A nightly regression should not block PRs
+    continue-on-error: ${{ matrix.rust == 'nightly' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-features --all-targets -- -W warnings
+      - run: cargo test --locked --all-features
+      # XXX: These are only split because --no-default-features fails on stable
+      - run: cargo test --locked --no-default-features --manifest-path emulator-2a/Cargo.toml
+      - run: cargo test --locked --no-default-features --manifest-path emulator-2a-lib/Cargo.toml

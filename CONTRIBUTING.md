@@ -7,12 +7,13 @@ Contributions to this project are very welcome. If you'd like to help by reporti
 Make sure to create an issue first, explaining what you're going to do.
 
 The CI should automatically check your code contributions and make sure, that everything has been formatted with `rustfmt`. It will also run all tests that it can find.
+Most of these checks are defined in `flake.nix`, so you can run them locally with `nix flake check`.
 
 ### README.md
 
 The README.md is auto-generated from the documentation of the binary in [emulator-2a/src/main.rs](emulator-2a/src/main.rs) by [`cargo-readme`](https://lib.rs/crates/cargo-readme).Make sure to update `main.rs` and generate the README.md using:
 ```console
-cargo readme -r emulator-2a --template ../README.tpl > README.md
+cargo readme -r emulator-2a --template README.tpl --output README.md
 ```
 The CI should complain if `main.rs` and the `README.md` are out of sync!
 
