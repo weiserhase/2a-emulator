@@ -9,8 +9,8 @@ use nom::{
     IResult,
 };
 
-use super::{Command, InputRegister, WaveAmount};
-use crate::tui::Part;
+use super::{Command, InputRegister, ScopeSetting, WaveAmount};
+use crate::{scope::probe::Probe, tui::Part};
 
 fn ws(input: &str) -> IResult<&str, &str> {
     is_a(" \t")(input)
@@ -60,7 +60,8 @@ fn eq_ws(input: &str) -> IResult<&str, &str> {
 fn parse_part(input: &str) -> IResult<&str, Part> {
     let register = value(Part::RegisterBlock, tag_no_case("register"));
     let memory = value(Part::Memory, tag_no_case("memory"));
-    alt((register, memory))(input)
+    let scope = value(Part::Scope, tag_no_case("scope"));
+    alt((register, memory, scope))(input)
 }
 
 /// `load path/to/program`
@@ -195,21 +196,68 @@ fn cmd_square_uio(input: &str) -> IResult<&str, Command> {
     )(input)
 }
 
-/// `record AO1 > out.csv` and `record off`
-///
-/// The path is whatever follows the `>`, trimmed, so it may contain spaces —
-/// the same deal `load` gives.
-fn cmd_record_ao1(input: &str) -> IResult<&str, Command> {
-    let path = verify(map(rest, str::trim), |path: &str| !path.is_empty());
-    let start = map(
-        tuple((tag_no_case("AO1"), ws_opt, tag(">"), ws_opt, path)),
-        |(_, _, _, _, path)| Command::RecordAo1(Some(path)),
-    );
-    let stop = value(
-        Command::RecordAo1(None),
-        alt((tag_no_case("off"), tag_no_case("stop"))),
-    );
-    preceded(terminated(tag_no_case("record"), ws), alt((start, stop)))(input)
+/// `scope`, and nothing after it: the same as `show scope`. Anything after
+/// it would be a [`cmd_scope_setting`].
+fn cmd_scope(input: &str) -> IResult<&str, Command> {
+    let nothing_more = verify(rest, |rest: &str| rest.trim().is_empty());
+    value(
+        Command::Show(Part::Scope),
+        terminated(tag_no_case("scope"), nothing_more),
+    )(input)
+}
+
+/// `500us`, `1 ms`, `0.2s`, `2ms/div`: seconds per division.
+fn time_per_div(input: &str) -> IResult<&str, f64> {
+    let unit = alt((
+        value(1e-3, tag_no_case("ms")),
+        value(1e-6, tag_no_case("us")),
+        value(1e-6, tag("\u{b5}s")),
+        value(1.0, tag_no_case("s")),
+    ));
+    map(
+        tuple((double, ws_opt, unit, opt(tag_no_case("/div")))),
+        |(number, _, unit, _)| number * unit,
+    )(input)
+}
+
+/// All of the rest, as probes: `AO1 AO2 UIO1`, `AO1, FF.3`.
+fn probes(input: &str) -> IResult<&str, Vec<Probe>> {
+    let probes: Option<Vec<Probe>> = input
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|name| !name.is_empty())
+        .map(Probe::parse)
+        .collect();
+    match probes {
+        Some(probes) if !probes.is_empty() => Ok(("", probes)),
+        _ => Err(nom::Err::Error((input, nom::error::ErrorKind::Verify))),
+    }
+}
+
+/// `on`, `off`, or a probe to trigger on.
+fn trigger_setting(input: &str) -> IResult<&str, ScopeSetting> {
+    let on = value(ScopeSetting::Trigger(true), tag_no_case("on"));
+    let off = value(ScopeSetting::Trigger(false), tag_no_case("off"));
+    let probe = |input| match probes(input) {
+        Ok((rest, probes)) if probes.len() == 1 => Ok((rest, ScopeSetting::TriggerOn(probes[0]))),
+        _ => Err(nom::Err::Error((input, nom::error::ErrorKind::Verify))),
+    };
+    alt((on, off, probe))(input)
+}
+
+/// `scope auto`, `scope 500us`, `scope trigger on|off|AO2`,
+/// `scope AO1 AO2 UIO1 FF.3`
+fn cmd_scope_setting(input: &str) -> IResult<&str, Command> {
+    let auto = value(ScopeSetting::Auto, tag_no_case("auto"));
+    let per_div = map(time_per_div, ScopeSetting::PerDiv);
+    let trigger = preceded(terminated(tag_no_case("trigger"), ws), trigger_setting);
+    let probes = map(probes, ScopeSetting::Probes);
+    map(
+        preceded(
+            terminated(tag_no_case("scope"), ws),
+            alt((auto, trigger, per_div, probes)),
+        ),
+        Command::ScopeSetting,
+    )(input)
 }
 
 /// `show blub`
@@ -246,7 +294,8 @@ pub fn parse_cmd(input: &str) -> IResult<&str, Command> {
         cmd_set_uiox,
         cmd_set_clock,
         cmd_square_uio,
-        cmd_record_ao1,
+        cmd_scope_setting,
+        cmd_scope,
         cmd_show,
         cmd_next,
         cmd_quit,
@@ -326,34 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn cmd_record_ao1_works() {
-        let parse = cmd_record_ao1;
-        use Command::*;
-
-        assert_eq!(
-            parse("record AO1 > out.csv"),
-            Ok(("", RecordAo1(Some("out.csv"))))
-        );
-        assert_eq!(
-            parse("record ao1>out.csv"),
-            Ok(("", RecordAo1(Some("out.csv"))))
-        );
-        assert_eq!(
-            parse("record AO1 >  a b/c.csv  "),
-            Ok(("", RecordAo1(Some("a b/c.csv"))))
-        );
-        assert_eq!(parse("record off"), Ok(("", RecordAo1(None))));
-        assert_eq!(parse("record STOP"), Ok(("", RecordAo1(None))));
-        // A missing path is not a recording.
-        assert!(parse("record AO1 >").is_err());
-        assert!(parse("record AO1 >   ").is_err());
-        assert!(parse("record AO1 out.csv").is_err());
-        assert!(parse("record").is_err());
-        // AO2 is not recorded.
-        assert!(parse("record AO2 > out.csv").is_err());
-    }
-
-    #[test]
     fn cmd_next_works() {
         let parse = cmd_next;
         use Command::*;
@@ -415,11 +436,53 @@ mod tests {
         assert_eq!(parse("unset J1"), Ok(("", SetJ1(false))));
         assert_eq!(parse("unset J2"), Ok(("", SetJ2(false))));
         assert_eq!(parse("set UIO1"), Ok(("", SetUio1(true))));
+        assert_eq!(parse("scope"), Ok(("", Show(Part::Scope))));
+        assert_eq!(parse(" SCOPE "), Ok(("", Show(Part::Scope))));
+        assert_eq!(parse("show scope"), Ok(("", Show(Part::Scope))));
         assert_eq!(
-            parse("  record AO1 > out.csv  "),
-            Ok(("", RecordAo1(Some("out.csv"))))
+            parse("scope auto"),
+            Ok(("", ScopeSetting(super::ScopeSetting::Auto)))
         );
-        assert_eq!(parse("record off"), Ok(("", RecordAo1(None))));
+        assert_eq!(
+            parse("scope 500us"),
+            Ok(("", ScopeSetting(super::ScopeSetting::PerDiv(500e-6))))
+        );
+        assert_eq!(
+            parse("scope 2 ms/div"),
+            Ok(("", ScopeSetting(super::ScopeSetting::PerDiv(2e-3))))
+        );
+        assert_eq!(
+            parse("scope 0.5s"),
+            Ok(("", ScopeSetting(super::ScopeSetting::PerDiv(0.5))))
+        );
+        assert_eq!(
+            parse("scope trigger off"),
+            Ok(("", ScopeSetting(super::ScopeSetting::Trigger(false))))
+        );
+        assert_eq!(
+            parse("scope trigger uio1"),
+            Ok((
+                "",
+                ScopeSetting(super::ScopeSetting::TriggerOn(
+                    Probe::parse("UIO1").unwrap()
+                ))
+            ))
+        );
+        assert_eq!(
+            parse("scope AO1 ao2, UIO1 FF.3"),
+            Ok((
+                "",
+                ScopeSetting(super::ScopeSetting::Probes(
+                    ["AO1", "AO2", "UIO1", "FF.3"]
+                        .iter()
+                        .map(|name| Probe::parse(name).unwrap())
+                        .collect()
+                ))
+            ))
+        );
+        // Something the scope does not know is not the plain `scope`.
+        assert!(parse("scope fast").is_err());
+        assert!(parse("scope AO1 AO7").is_err());
         assert_eq!(parse("\tset UIO2"), Ok(("", SetUio2(true))));
         assert_eq!(parse("set UIO3"), Ok(("", SetUio3(true))));
         assert_eq!(parse("unset UIO1"), Ok(("", SetUio1(false))));

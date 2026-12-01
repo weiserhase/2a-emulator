@@ -8,7 +8,7 @@ use tui::{buffer::Buffer, layout::Rect, style::Color, style::Style, widgets::Sta
 
 mod parser;
 
-use crate::{helpers, tui::Part};
+use crate::{helpers, scope::probe::Probe, tui::Part};
 use parser::parse_cmd;
 
 /// An Input field widget.
@@ -96,9 +96,8 @@ pub enum Command<'a> {
     Show(Part),
     /// Execute the next N cycles.
     Next(usize),
-    /// Record the analog output AO1 to the file .0, or stop recording if
-    /// that is [`None`].
-    RecordAo1(Option<&'a str>),
+    /// Change a setting of the oscilloscope shown with `show scope`.
+    ScopeSetting(ScopeSetting),
     /// Quit the program.
     Quit,
 }
@@ -284,6 +283,21 @@ impl InputState {
             self.input_index = self.input.len();
         }
     }
+}
+
+/// A setting of the oscilloscope, see [`Command::ScopeSetting`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScopeSetting {
+    /// Let the time base follow the signal.
+    Auto,
+    /// This many seconds per division.
+    PerDiv(f64),
+    /// Trigger on or off.
+    Trigger(bool),
+    /// Trigger on and measure this probe.
+    TriggerOn(Probe),
+    /// Show these probes.
+    Probes(Vec<Probe>),
 }
 
 impl<'a> Command<'a> {

@@ -9,7 +9,7 @@ const COMMAND_HELP_DEFAULT: &[(&str, &str)] = &[
     ("set …", "Change a settings"),
     ("unset …", "Unset a bool setting"),
     ("square …", "Square wave on a UIO"),
-    ("record …", "Record AO1 to a CSV"),
+    ("scope …", "Oscilloscope"),
     ("show …", "Select part to display"),
     ("next <N>", "Run N cycles"),
     ("quit", "Exit the program"),
@@ -40,15 +40,21 @@ const COMMAND_HELP_UNSET: &[(&str, &str)] = &[
 const COMMAND_HELP_SHOW: &[(&str, &str)] = &[
     ("memory", "Show the main memory"),
     ("register", "Show the registers"),
+    ("scope", "Show the oscilloscope"),
+];
+const COMMAND_HELP_SCOPE: &[(&str, &str)] = &[
+    ("AO1 UIO1 …", "Probes to show"),
+    ("", "AO1-2 AI1-2 TEMP"),
+    ("", "UIO1-3 CP1-2 J1-2 FAN"),
+    ("", "DI1 DO1-2 FE FF, .N bit"),
+    ("<TIME>", "Per div, i.e. 500us"),
+    ("auto", "Time base follows"),
+    ("trigger on|off|…", "Or probe to trigger"),
 ];
 const COMMAND_HELP_SQUARE: &[(&str, &str)] = &[
     ("UIO1 = <N>", "Half-period in cycles"),
     ("UIO2 = <N>", "or a freq: 1kHz"),
     ("UIO3 = <N>", "0 stops the wave"),
-];
-const COMMAND_HELP_RECORD: &[(&str, &str)] = &[
-    ("AO1 > FILE", "Write AO1 to FILE"),
-    ("off", "Stop recording"),
 ];
 const COMMAND_HELP_LOAD: &[(&str, &str)] = &[("PATH", "Path to the program")];
 const COMMAND_HELP_NEXT: &[(&str, &str)] = &[("<N>", "Optional number of cycles")];
@@ -80,10 +86,10 @@ impl<'a> CommandHelpWidget<'a> {
             COMMAND_HELP_UNSET.len()
         } else if input.starts_with("square ") {
             COMMAND_HELP_SQUARE.len()
-        } else if input.starts_with("record ") {
-            COMMAND_HELP_RECORD.len()
         } else if input.starts_with("show ") {
             COMMAND_HELP_SHOW.len()
+        } else if input.starts_with("scope ") {
+            COMMAND_HELP_SCOPE.len()
         } else if input.starts_with("next ") {
             COMMAND_HELP_NEXT.len()
         } else {
@@ -120,10 +126,10 @@ impl<'a> Widget for CommandHelpWidget<'a> {
             COMMAND_HELP_UNSET
         } else if input.starts_with("square ") {
             COMMAND_HELP_SQUARE
-        } else if input.starts_with("record ") {
-            COMMAND_HELP_RECORD
         } else if input.starts_with("show ") {
             COMMAND_HELP_SHOW
+        } else if input.starts_with("scope ") {
+            COMMAND_HELP_SCOPE
         } else if input.starts_with("next ") {
             COMMAND_HELP_NEXT
         } else {

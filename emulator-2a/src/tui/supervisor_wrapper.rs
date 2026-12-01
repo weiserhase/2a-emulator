@@ -1,6 +1,6 @@
 use emulator_2a_lib::{
     compiler::ByteCode,
-    machine::{Machine, StepMode},
+    machine::{Machine, State, StepMode},
 };
 use tui::{
     buffer::Buffer,
@@ -9,10 +9,7 @@ use tui::{
     widgets::{StatefulWidget, Widget},
 };
 
-use log::warn;
-
 use std::{
-    io,
     ops::{Deref, DerefMut},
     path::PathBuf,
 };
@@ -20,7 +17,11 @@ use std::{
 use crate::{
     args::InitialMachineConfiguration,
     helpers,
-    record::Ao1Recorder,
+    scope::{
+        probe::Probe,
+        screen::{Recording, Scope, ScopeScreen},
+        SAMPLE_RATE,
+    },
     tui::{
         display::Display,
         show_widgets::{MemoryWidget, RegisterBlockWidget},
@@ -35,6 +36,10 @@ const OUTPUT_REGISTER_WIDGET_HEIGHT: u16 = 3;
 const INPUT_REGISTER_WIDGET_WIDTH: u16 = 4 * BYTE_WIDTH + 3 * ONE_SPACE;
 const INPUT_REGISTER_WIDGET_HEIGHT: u16 = 3;
 const BOARD_INFO_SIDEBAR_WIDGET_WIDTH: u16 = 20;
+/// The register block: a name, a space and eight bits, then a gap.
+const REGISTER_BLOCK_WIDGET_WIDTH: u16 = 3 + BYTE_WIDTH + 2 * ONE_SPACE;
+/// The narrowest the memory display works with, next to the registers.
+const MEMORY_WIDGET_MIN_WIDTH: u16 = 50;
 const SHOW_PART_START_Y_OFFSET: u16 =
     INPUT_REGISTER_WIDGET_HEIGHT + OUTPUT_REGISTER_WIDGET_HEIGHT + 2 * ONE_SPACE;
 
@@ -82,10 +87,14 @@ pub struct MachineState {
     ///
     /// Deliberately not [`uio_square_cycle`](Self::uio_square_cycle), which
     /// restarts whenever a wave is reconfigured. This one only ever counts up,
-    /// so a recording keeps a single consistent time axis.
+    /// so the oscilloscope keeps a single consistent time axis.
     cycle: usize,
-    /// Where the analog output AO1 is being written to, if anywhere.
-    ao1_recorder: Option<Ao1Recorder>,
+    /// The oscilloscope of the `show scope` part, once it was asked for.
+    scope: Option<EmbeddedScope>,
+    /// Whether the machine was clocked by hand since autorun was last on.
+    /// The oscilloscope then shows the newest samples and the current levels,
+    /// so that every step shows on it.
+    stepping: bool,
     /// The clock frequency of the emulated machine, in Hertz.
     clock_frequency: f64,
     /// Currenly active program.
@@ -100,6 +109,50 @@ pub struct MachineState {
 pub enum Part {
     RegisterBlock,
     Memory,
+    /// The oscilloscope on the analog output AO1.
+    Scope,
+}
+
+/// The oscilloscope shown as a [`Part`]: what its probes recorded, and its
+/// settings.
+#[derive(Debug)]
+struct EmbeddedScope {
+    recording: Recording,
+    /// The cycle the next sample is due at. Samples are spaced in emulated
+    /// time, so that times on the screen are the machine's.
+    next_sample: f64,
+    cycles_per_sample: f64,
+    scope: Scope,
+}
+
+impl EmbeddedScope {
+    fn new(probes: Vec<Probe>, cycle: usize, clock: f64, scope: Scope) -> Self {
+        EmbeddedScope {
+            recording: Recording::new(probes, SAMPLE_RATE),
+            next_sample: cycle as f64,
+            cycles_per_sample: clock / SAMPLE_RATE,
+            scope,
+        }
+    }
+
+    /// Record the probes for every sample due before the clock edge `until`.
+    ///
+    /// Called before each edge, with the levels that hold until it.
+    fn sample(&mut self, until: usize, machine: &emulator_2a_lib::machine::Machine) {
+        if self.next_sample >= until as f64 {
+            return;
+        }
+        let values: Vec<f32> = self
+            .recording
+            .probes()
+            .iter()
+            .map(|probe| probe.read(machine))
+            .collect();
+        while self.next_sample < until as f64 {
+            self.recording.push(values.iter().copied());
+            self.next_sample += self.cycles_per_sample;
+        }
+    }
 }
 
 impl MachineState {
@@ -116,7 +169,8 @@ impl MachineState {
             uio_squares: [None; 3],
             uio_square_cycle: 0,
             cycle: 0,
-            ao1_recorder: None,
+            scope: None,
+            stepping: false,
             clock_frequency: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
             program: None,
         }
@@ -139,14 +193,45 @@ impl MachineState {
             uio_squares: [None; 3],
             uio_square_cycle: 0,
             cycle: 0,
-            ao1_recorder: None,
+            scope: None,
+            stepping: false,
             clock_frequency: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
             program: Some(path.into()),
         }
     }
     /// Select another part for display.
+    ///
+    /// The oscilloscope starts recording AO1 the first time it is shown, and
+    /// keeps doing so, so that it still knows the signal when shown again.
     pub fn show(&mut self, part: Part) {
+        if part == Part::Scope {
+            self.scope();
+        }
         self.part = part;
+    }
+
+    /// The oscilloscope's settings, starting it on AO1 if it is not running.
+    pub fn scope(&mut self) -> &mut Scope {
+        let (cycle, clock) = (self.cycle, self.clock_frequency);
+        &mut self
+            .scope
+            .get_or_insert_with(|| {
+                EmbeddedScope::new(vec![Probe::AO1], cycle, clock, Scope::new(SAMPLE_RATE))
+            })
+            .scope
+    }
+
+    /// Probe `probes` with the oscilloscope from now on, keeping its settings.
+    ///
+    /// What the previous probes recorded is dropped.
+    pub fn set_scope_probes(&mut self, probes: Vec<Probe>) {
+        let settings = self.scope().clone();
+        self.scope = Some(EmbeddedScope::new(
+            probes,
+            self.cycle,
+            self.clock_frequency,
+            settings,
+        ));
     }
 
     /// The clock frequency of the emulated machine, in Hertz.
@@ -163,6 +248,9 @@ impl MachineState {
     pub fn set_clock_frequency(&mut self, clock_frequency: f64) {
         if clock_frequency > 0.0 {
             self.clock_frequency = clock_frequency;
+            if let Some(embedded) = &mut self.scope {
+                embedded.cycles_per_sample = clock_frequency / SAMPLE_RATE;
+            }
         }
     }
 
@@ -192,13 +280,47 @@ impl MachineState {
         }
     }
 
-    /// Emulate a rising CLK edge, driving any configured square waves first.
+    /// Press the CLK key: one clock edge, or in assembly step mode the rest
+    /// of the current instruction. Returns the number of clock edges.
     ///
     /// This deliberately shadows [`Machine::trigger_key_clock`], which is
     /// otherwise reachable through this type's [`Deref`] impl. Inherent
     /// methods take precedence over `Deref`, so every existing caller picks
-    /// this up and no clock edge can bypass the wave generator.
-    pub fn trigger_key_clock(&mut self) {
+    /// this up and no clock edge can bypass the wave generator or the
+    /// oscilloscope. That is also why an instruction is stepped through here,
+    /// edge by edge, the same way the library does it, rather than handed to
+    /// the library whole: every edge has to drive the square waves and count
+    /// towards the time the oscilloscope shows.
+    pub fn trigger_key_clock(&mut self) -> usize {
+        let running = |machine: &Machine| machine.state() == State::Running;
+        let edges = match self.machine.step_mode() {
+            StepMode::Real => {
+                self.clock_edge();
+                1
+            }
+            StepMode::Assembly => {
+                let mut edges = 0;
+                // Start the next instruction ...
+                while self.machine.is_instruction_done() && running(&self.machine) {
+                    self.clock_edge();
+                    edges += 1;
+                }
+                // ... and finish it.
+                while !self.machine.is_instruction_done() && running(&self.machine) {
+                    self.clock_edge();
+                    edges += 1;
+                }
+                edges
+            }
+        };
+        if !self.auto_run_mode {
+            self.stepping = true;
+        }
+        edges
+    }
+
+    /// Emulate a rising clock edge, driving any configured square waves first.
+    fn clock_edge(&mut self) {
         for (index, half_period) in self.uio_squares.iter().enumerate() {
             let half_period = match half_period {
                 Some(half_period) => *half_period,
@@ -214,46 +336,20 @@ impl MachineState {
             }
         }
         self.uio_square_cycle = self.uio_square_cycle.wrapping_add(1);
-        self.machine.trigger_key_clock();
-        self.cycle = self.cycle.wrapping_add(1);
-        self.sample_ao1();
-    }
-
-    /// Start writing the analog output AO1 to `path`, as CSV.
-    ///
-    /// Truncates the file if it exists and replaces any recording already
-    /// running. The current voltage is written straight away, so the file
-    /// describes AO1 from this moment on rather than from its first change.
-    pub fn start_ao1_recording(&mut self, path: &str) -> io::Result<()> {
-        let mut recorder = Ao1Recorder::create(path)?;
-        recorder.sample(self.cycle, *self.machine.bus().board().digital_output1())?;
-        self.ao1_recorder = Some(recorder);
-        Ok(())
-    }
-
-    /// Stop writing the analog output AO1, if a recording is running.
-    pub fn stop_ao1_recording(&mut self) {
-        self.ao1_recorder = None;
-    }
-
-    /// Offer the current AO1 voltage to the recorder, if one is running.
-    ///
-    /// A recording that cannot be written is dropped rather than retried every
-    /// cycle: the disk is not going to get better while the machine runs, and
-    /// an error per clock edge would drown the log.
-    fn sample_ao1(&mut self) {
-        let byte = *self.machine.bus().board().digital_output1();
-        let cycle = self.cycle;
-        if let Some(recorder) = &mut self.ao1_recorder {
-            if let Err(err) = recorder.sample(cycle, byte) {
-                warn!("Recording AO1 failed, stopping: {}", err);
-                self.ao1_recorder = None;
-            }
+        // Before the edge: the levels now hold until it.
+        let until = self.cycle.wrapping_add(1);
+        if let Some(embedded) = &mut self.scope {
+            embedded.sample(until, &self.machine);
         }
+        self.machine.raw_mut().trigger_clock_edge();
+        self.cycle = until;
     }
 
     pub fn toggle_auto_run_mode(&mut self) {
-        self.auto_run_mode = !self.auto_run_mode
+        self.auto_run_mode = !self.auto_run_mode;
+        if self.auto_run_mode {
+            self.stepping = false;
+        }
     }
 
     pub fn toggle_step_mode(&mut self) {
@@ -422,16 +518,47 @@ impl StatefulWidget for MachineWidget {
             width: area.width.saturating_sub(BOARD_INFO_SIDEBAR_WIDGET_WIDTH),
             ..area
         };
-        // Render the additional part
+        // The registers always stay in view, on the left; the selected part
+        // goes next to them. Only the memory display, which needs the room,
+        // takes the whole width when there is not enough for both.
+        let beside = Rect {
+            x: show_area.x + REGISTER_BLOCK_WIDGET_WIDTH,
+            width: show_area.width.saturating_sub(REGISTER_BLOCK_WIDGET_WIDTH),
+            ..show_area
+        };
+        let registers_fit = state.part != Part::Memory || beside.width >= MEMORY_WIDGET_MIN_WIDTH;
+        if registers_fit {
+            let registers = state.machine.registers();
+            RegisterBlockWidget(registers).render(show_area, buf);
+        }
+        let part_area = if registers_fit { beside } else { show_area };
 
         match state.part {
             Part::Memory => {
                 let memory = state.machine.bus().memory();
-                MemoryWidget(memory).render(show_area, buf)
+                MemoryWidget(memory).render(part_area, buf)
             }
-            Part::RegisterBlock => {
-                let registers = state.machine.registers();
-                RegisterBlockWidget(registers).render(show_area, buf)
+            // Nothing besides the registers.
+            Part::RegisterBlock => {}
+            Part::Scope => {
+                let machine = &state.machine;
+                let embedded = state.scope.as_mut().expect("shown scopes are started");
+                let picture = if state.stepping {
+                    let now: Vec<f32> = embedded
+                        .recording
+                        .probes()
+                        .iter()
+                        .map(|probe| probe.read(machine))
+                        .collect();
+                    embedded.scope.picture_now(&embedded.recording, &now)
+                } else {
+                    embedded.scope.picture(&embedded.recording)
+                };
+                ScopeScreen {
+                    scope: &embedded.scope,
+                    picture: &picture,
+                }
+                .render(part_area, buf)
             }
         }
 
@@ -507,49 +634,57 @@ mod tests {
     }
 
     #[test]
-    fn recording_ao1_writes_every_change_of_the_voltage() {
-        let path = std::env::temp_dir().join(format!("2a-tui-ao1-{}.csv", std::process::id()));
+    fn the_scope_samples_the_level_before_every_sampled_edge() {
         let mut machine = machine_running(RAMP, "<ramp>");
-        machine
-            .start_ao1_recording(&path.to_string_lossy())
-            .unwrap();
+        // As many samples per second as cycles: one sample per edge.
+        machine.set_clock_frequency(SAMPLE_RATE);
+        machine.show(Part::Scope);
+        let ao1 = |machine: &MachineState| Probe::AO1.read(&machine.machine) as f64;
+        let mut expected = Vec::new();
         for _ in 0..64 {
+            expected.push(ao1(&machine));
             machine.trigger_key_clock();
         }
-        machine.stop_ao1_recording();
-
-        let csv = std::fs::read_to_string(&path).unwrap();
-        let mut lines = csv.lines();
-        assert_eq!(lines.next(), Some("cycle,volts"));
-        // The voltage before the first edge, then one row per DAC write. The
-        // loop is 17 cycles long, so 64 edges get through three of them.
-        assert_eq!(lines.next(), Some("0,0.00"));
-        let rows: Vec<&str> = lines.collect();
-        assert!(!rows.is_empty(), "the ramp never reached the DAC");
-        for row in &rows {
-            let (cycle, volts) = row.split_once(',').expect("a row is `cycle,volts`");
-            assert!(cycle.parse::<usize>().unwrap() <= 64);
-            assert!(volts.parse::<f32>().unwrap() <= 2.55);
+        // Half the rate from here on: one sample every other edge.
+        machine.set_clock_frequency(2.0 * SAMPLE_RATE);
+        for cycle in 0..8 {
+            if cycle % 2 == 0 {
+                expected.push(ao1(&machine));
+            }
+            machine.trigger_key_clock();
         }
-        std::fs::remove_file(&path).ok();
+        let recording = &machine.scope.as_ref().unwrap().recording;
+        assert_eq!(recording.tail(0, usize::MAX), expected);
+        assert!(
+            expected.iter().any(|&volts| volts > 0.0),
+            "the ramp never reached the DAC"
+        );
     }
 
     #[test]
-    fn a_recording_that_was_stopped_is_not_written_to_again() {
-        let path = std::env::temp_dir().join(format!("2a-tui-stop-{}.csv", std::process::id()));
-        let mut machine = machine_running(RAMP, "<ramp>");
-        machine
-            .start_ao1_recording(&path.to_string_lossy())
-            .unwrap();
-        machine.stop_ao1_recording();
-        for _ in 0..64 {
-            machine.trigger_key_clock();
+    fn an_assembly_step_counts_every_clock_edge_of_the_instruction() {
+        let mut machine = idle_machine();
+        machine.set_uio_square(1, 4);
+        // One sample per clock edge.
+        machine.set_clock_frequency(SAMPLE_RATE);
+        machine.show(Part::Scope);
+        machine.toggle_step_mode();
+        assert_eq!(machine.step_mode(), StepMode::Assembly);
+
+        let mut edges = 0;
+        // The first press only finishes the reset.
+        edges += machine.trigger_key_clock();
+        for _ in 0..4 {
+            let step = machine.trigger_key_clock();
+            // Every `JR` takes five clock edges, not one.
+            assert_eq!(step, 5);
+            edges += step;
         }
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "cycle,volts\n0,0.00\n"
-        );
-        std::fs::remove_file(&path).ok();
+        assert_eq!(machine.cycle, edges);
+        assert_eq!(machine.uio_square_cycle, edges);
+        let recording = &machine.scope.as_ref().unwrap().recording;
+        assert_eq!(recording.len(), edges);
+        assert!(machine.stepping);
     }
 
     #[test]

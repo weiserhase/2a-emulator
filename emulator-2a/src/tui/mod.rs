@@ -36,7 +36,7 @@ use crate::{
 };
 pub use board_info_sidebar::BoardInfoSidebarWidget;
 use events::Events;
-use input::{Command, InputRegister, InputState};
+use input::{Command, InputRegister, InputState, ScopeSetting};
 use interface::Interface;
 pub use notification::{NotificationState, NotificationWidget};
 pub use program_help_sidebar::{KeybindingHelpState, ProgramDisplayState, ProgramHelpSidebar};
@@ -80,7 +80,7 @@ impl Tui {
     pub fn new(args: &InteractiveArgs) -> Result<Self, Error> {
         let strict = args.init.strict;
         let mut notification_state = NotificationState::empty();
-        let (machine, program_display_state) = if let Some(path) = args.program.as_ref() {
+        let (mut machine, program_display_state) = if let Some(path) = args.program.as_ref() {
             let bytecode = compile_program(path, strict)?;
             notification_state.current = assembler_warnings_notification(&bytecode);
             (
@@ -90,6 +90,7 @@ impl Tui {
         } else {
             (MachineState::new(&args.init), ProgramDisplayState::empty())
         };
+        machine.set_clock_frequency(args.clock);
         let events = Events::new();
         let input_field = InputState::new();
         let keybinding_state = KeybindingHelpState::init();
@@ -109,7 +110,11 @@ impl Tui {
     /// Create a new TUI from the given command line arguments
     /// and start it immidiately.
     pub fn run_with_args(args: &InteractiveArgs) -> Result<(), Error> {
-        Tui::new(args)?.run()
+        let mut tui = Tui::new(args)?;
+        if args.scope {
+            tui.machine.show(Part::Scope);
+        }
+        tui.run()
     }
     /// Run the main loop.
     pub fn run(mut self) -> Result<(), Error> {
@@ -154,8 +159,8 @@ impl Tui {
                     && executed_cycles < (self.machine.clock_frequency() as u64) / FRAMES_PER_SECOND
                 {
                     // Let the machine do some work
-                    self.machine.trigger_key_clock();
-                    executed_cycles += 1;
+                    // At least one, so a halted machine cannot stall the loop.
+                    executed_cycles += self.machine.trigger_key_clock().max(1) as u64;
                 }
                 thread::sleep(dur_sub(DURATION_BETWEEN_FRAMES, last_draw.elapsed()));
             } else if last_draw.elapsed() < DURATION_BETWEEN_FRAMES {
@@ -300,17 +305,21 @@ impl Tui {
                 Command::Show(part) => self.machine.show(part),
                 Command::Next(cycles) => {
                     for _ in 0..cycles {
-                        self.machine.trigger_key_clock()
+                        self.machine.trigger_key_clock();
                     }
                 }
-                Command::RecordAo1(Some(path)) => {
-                    if let Err(e) = self.machine.start_ao1_recording(path) {
-                        warn!("Failed to record AO1: {}", e);
-                        self.notification_state.current =
-                            Some(format!("Failed to record AO1 to {}:\n\n{}", path, e));
+                Command::ScopeSetting(setting) => {
+                    match setting {
+                        ScopeSetting::Auto => self.machine.scope().set_auto(None),
+                        ScopeSetting::PerDiv(seconds) => self.machine.scope().set_per_div(seconds),
+                        ScopeSetting::Trigger(on) => self.machine.scope().set_trigger(on),
+                        ScopeSetting::TriggerOn(probe) => {
+                            self.machine.scope().set_trigger_probe(probe)
+                        }
+                        ScopeSetting::Probes(probes) => self.machine.set_scope_probes(probes),
                     }
+                    self.machine.show(Part::Scope);
                 }
-                Command::RecordAo1(None) => self.machine.stop_ao1_recording(),
                 Command::Quit => return true,
             }
         } else {

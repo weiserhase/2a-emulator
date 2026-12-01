@@ -1,20 +1,13 @@
 use derive_builder::Builder;
 use thiserror::Error;
 
-use std::{
-    marker::PhantomData,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
-};
+use std::{marker::PhantomData, time::Duration};
 
 use crate::{
     compiler::{AssemblerWarning, ByteCode, Translator},
     machine::{Machine, MachineConfig, State, UioPin},
     parser::{AsmParser, ParserError},
-    testbench::{Program, Schedule, Stimulus, TestCase},
+    testbench::{Program, TestCase},
 };
 
 #[derive(Debug, Builder, Clone, PartialEq)]
@@ -37,11 +30,6 @@ pub struct RunnerConfig<'a> {
     /// Square waves to drive onto the universal I/O pins UIO1, UIO2 and UIO3.
     #[builder(default, setter(into))]
     pub uio_squares: [Option<usize>; 3],
-    /// Collect a trace of the analog output AO1 while the machine runs.
-    ///
-    /// Off by default, in which case [`RunResults::ao1_trace`] stays empty.
-    #[builder(default)]
-    pub record_ao1: bool,
     /// Prevent the manual creation of this struct for the purpose of extension
     #[builder(setter(skip), default)]
     _phantom: PhantomData<u8>,
@@ -60,13 +48,6 @@ pub struct RunResults<'a> {
     /// Reference to the configuration that was used to
     /// generate this result.
     pub config: &'a RunnerConfig<'a>,
-    /// Every change of the analog output AO1, as `(cycle, DAC byte)`.
-    ///
-    /// Empty unless [`RunnerConfig::record_ao1`] was set. The cycle counts the
-    /// clock edges executed before the sample was taken, so the first entry is
-    /// the value the DAC held before the run started, and the last is the value
-    /// it was left with.
-    pub ao1_trace: Vec<(usize, u8)>,
     /// Problems the program assembled despite.
     ///
     /// Problems found while running are in
@@ -138,54 +119,19 @@ impl<'a> RunnerConfig<'a> {
         let bytecode = Translator::compile(&parsed);
         let assembler_warnings = bytecode.warnings.clone();
 
-        let mut case = self.as_test_case(bytecode);
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        if self.record_ao1 {
-            case = case.on(Schedule::always(), record_ao1(Arc::clone(&trace)));
-        }
-
-        let outcome = case
+        let outcome = self
+            .as_test_case(bytecode)
             .execute()
             .expect("BUG: an already compiled program cannot fail to compile");
-
-        // The recording stimulus runs *before* each edge, so it never sees the
-        // value the last edge produced. Take that one from the finished machine.
-        let mut ao1_trace = std::mem::take(&mut *trace.lock().expect("the run has finished"));
-        if self.record_ao1 {
-            push_ao1_sample(&mut ao1_trace, outcome.cycles, &outcome.machine);
-        }
 
         Ok(RunResults {
             config: self,
             time_taken: outcome.duration,
             emulated_cycles: outcome.cycles,
             machine: outcome.machine,
-            ao1_trace,
             assembler_warnings,
             _phantom: PhantomData,
         })
-    }
-}
-
-/// A [`Stimulus`] that appends every change of AO1 to `trace`.
-///
-/// Paired with [`Schedule::always`], which fires before every clock edge
-/// starting at cycle 0, so the counter kept here *is* the number of edges the
-/// machine has already executed.
-fn record_ao1(trace: Arc<Mutex<Vec<(usize, u8)>>>) -> Stimulus {
-    let cycle = AtomicUsize::new(0);
-    Stimulus::custom("record AO1", move |machine: &mut Machine| {
-        let cycle = cycle.fetch_add(1, Ordering::Relaxed);
-        let mut trace = trace.lock().expect("the run is single-threaded");
-        push_ao1_sample(&mut trace, cycle, machine);
-    })
-}
-
-/// Append the DAC value at `cycle` to `trace`, unless it has not changed.
-fn push_ao1_sample(trace: &mut Vec<(usize, u8)>, cycle: usize, machine: &Machine) {
-    let byte = *machine.bus().board().digital_output1();
-    if trace.last().map(|(_, last)| *last) != Some(byte) {
-        trace.push((cycle, byte));
     }
 }
 
@@ -292,53 +238,6 @@ mod tests {
             .build()
             .unwrap();
         expectations.verify(&res).expect("Verification failed");
-    }
-
-    #[test]
-    fn ao1_is_only_traced_when_asked_for() {
-        let program = r#"#! mrasm
-                CLR R0
-            LOOP:
-                ST (0xF0), R0
-                INC R0
-                JR LOOP
-        "#;
-        let quiet = RunnerConfigBuilder::default()
-            .with_max_cycles(100)
-            .with_program(program)
-            .build()
-            .unwrap();
-        assert!(quiet.run().unwrap().ao1_trace.is_empty());
-
-        let recording = RunnerConfigBuilder::default()
-            .with_max_cycles(100)
-            .with_record_ao1(true)
-            .with_program(program)
-            .build()
-            .unwrap();
-        let trace = recording.run().unwrap().ao1_trace;
-        // The DAC starts at zero, then climbs one step per loop iteration.
-        assert_eq!(trace[0], (0, 0));
-        assert!(
-            trace.len() > 1,
-            "the ramp never reached the DAC: {:?}",
-            trace
-        );
-        for pair in trace.windows(2) {
-            assert!(pair[0].0 < pair[1].0, "cycles must increase: {:?}", trace);
-            assert_ne!(pair[0].1, pair[1].1, "only changes belong in a trace");
-        }
-    }
-
-    #[test]
-    fn a_program_that_leaves_the_dac_alone_traces_one_value() {
-        let config = RunnerConfigBuilder::default()
-            .with_max_cycles(10_000)
-            .with_record_ao1(true)
-            .with_program("#! mrasm\nLOOP:\n    JR LOOP\n")
-            .build()
-            .unwrap();
-        assert_eq!(config.run().unwrap().ao1_trace, [(0, 0)]);
     }
 
     #[test]
