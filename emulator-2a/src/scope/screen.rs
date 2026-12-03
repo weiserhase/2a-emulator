@@ -24,15 +24,13 @@ use super::{
     signal::{self, DIVISIONS, TIME_PER_DIV},
 };
 
-/// How much of the signal is kept, in seconds: the longest picture and some.
-const HISTORY: f64 = 12.0;
+/// How much of the signal is kept, in seconds: enough for the longest
+/// picture, ten seconds at 1 s per division, to find a trigger in it.
+const HISTORY: f64 = 22.0;
 /// How much of the signal the measurements look at, in seconds.
 const ANALYSIS: f64 = 2.0;
 /// The part of the picture before the trigger point.
 pub const PRE_TRIGGER: f64 = 0.1;
-/// The longest picture that waits for a trigger, in seconds. Slower time
-/// bases simply show the latest samples, scrolling.
-const MAX_TRIGGERED: f64 = 1.0;
 /// The time base [`TIME_PER_DIV`] starts with, until the signal says better.
 const INITIAL_TIME_PER_DIV: usize = 6;
 /// Columns left of the screen, for the names, the scale and the trigger marker.
@@ -110,8 +108,8 @@ pub struct Scope {
     /// Whether the time base follows the signal.
     auto_time: bool,
     trigger: bool,
-    /// The probe to trigger on and measure; the first one if not set or not
-    /// probed.
+    /// The probe to trigger on and measure. If not set, or not probed, the
+    /// one with the longest period, see [`Scope::picture`].
     trigger_probe: Option<Probe>,
 }
 
@@ -208,19 +206,41 @@ impl Scope {
 
     /// The picture of the latest samples of `recording`, adjusting the time
     /// base first if it follows the signal.
+    ///
+    /// It triggers on the probe chosen with [`set_trigger_probe`], or else on
+    /// the one with the longest period. Probes whose signals are tied to it,
+    /// like a pin and a counter bit that toggles on every edge of it, repeat
+    /// within that period, so the whole picture stands still. Triggering on
+    /// the faster one would show the slower one in a different phase every
+    /// other time, as a bench oscilloscope would too.
+    ///
+    /// [`set_trigger_probe`]: Self::set_trigger_probe
     pub fn picture(&mut self, recording: &Recording) -> Picture {
-        let trigger_channel = self
-            .trigger_probe
-            .and_then(|probe| recording.probes().iter().position(|&p| p == probe))
-            .unwrap_or(0);
         let analysed = (self.rate * ANALYSIS) as usize;
-        let recent = if recording.probes().is_empty() {
-            Vec::new()
-        } else {
-            recording.tail(trigger_channel, analysed)
-        };
-        let period = signal::period(&recent).map(|samples| samples / self.rate);
-        let level = signal::mid_level(&recent);
+        let recent: Vec<Vec<f64>> = (0..recording.probes().len())
+            .map(|channel| recording.tail(channel, analysed))
+            .collect();
+        let chosen = self
+            .trigger_probe
+            .and_then(|probe| recording.probes().iter().position(|&p| p == probe));
+        let periods: Vec<Option<f64>> = recent
+            .iter()
+            .map(|samples| signal::period(samples))
+            .collect();
+        let trigger_channel = chosen.unwrap_or_else(|| {
+            // The longest period; the first probe if none has one.
+            (0..periods.len())
+                .filter(|&channel| periods[channel].is_some())
+                .max_by(|&a, &b| periods[a].unwrap().total_cmp(&periods[b].unwrap()))
+                .unwrap_or(0)
+        });
+        let recent = recent.get(trigger_channel).map_or(&[][..], Vec::as_slice);
+        let period = periods
+            .get(trigger_channel)
+            .copied()
+            .flatten()
+            .map(|samples| samples / self.rate);
+        let level = signal::mid_level(recent);
         if let (true, Some(period)) = (self.auto_time, period) {
             // Only when it is clearly off, so it does not flip back and forth.
             if !(1.5..=6.0).contains(&signal::periods_on_screen(period, self.per_div())) {
@@ -229,16 +249,17 @@ impl Scope {
         }
 
         let window = DIVISIONS * self.per_div() * self.rate;
-        // Enough to find a trigger: the picture, and a period to find it in.
-        let period_samples = period.map_or(0.0, |period| period * self.rate);
-        let wanted = (2.0 * window + period_samples) as usize + 1;
+        // Enough to find a trigger: the picture, and somewhat more than a
+        // period to find a crossing in. Without a period, a second picture.
+        let search = period.map_or(window, |period| 1.5 * period * self.rate);
+        let wanted = (window + search) as usize + 1;
         let traces: Vec<Vec<f64>> = (0..recording.probes().len())
             .map(|channel| recording.tail(channel, wanted))
             .collect();
         let shown = traces.get(trigger_channel).map_or(0, Vec::len);
         let free_running = shown as f64 - window;
         let triggered_start = match level {
-            Some(level) if self.trigger && window / self.rate <= MAX_TRIGGERED => signal::trigger(
+            Some(level) if self.trigger => signal::trigger(
                 &traces[trigger_channel],
                 level,
                 window,
@@ -256,7 +277,7 @@ impl Scope {
             level,
             triggered: triggered_start.is_some(),
             period,
-            range: signal::range(&recent),
+            range: signal::range(recent),
         }
     }
 }
@@ -664,11 +685,11 @@ mod tests {
     fn a_recording_forgets_what_is_too_old() {
         // One sample per second, so it holds HISTORY of them.
         let mut recording = Recording::new(vec![Probe::AO1], 1.0);
-        for sample in 0..20 {
+        for sample in 0..40 {
             recording.push([sample as f32]);
         }
         assert_eq!(recording.len(), HISTORY as usize);
-        assert_eq!(recording.tail(0, 1), [19.0]);
+        assert_eq!(recording.tail(0, 1), [39.0]);
     }
 
     #[test]
@@ -697,8 +718,9 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_is_triggered_and_measured_on_the_first_probe() {
+    fn the_picture_is_triggered_and_measured_on_the_chosen_probe() {
         let mut scope = Scope::new(48_000.0);
+        scope.set_trigger_probe(Probe::AO1);
         // 492 Hz, like the sine of funktionsgenerator-periode with FD = 1.
         let picture = scope.picture(&recording(97.6, 96_000));
         let period = picture.period.unwrap();
@@ -718,15 +740,63 @@ mod tests {
     }
 
     #[test]
-    fn another_probe_can_be_triggered_on() {
+    fn by_default_the_probe_with_the_longest_period_is_triggered_on() {
         let mut scope = Scope::new(48_000.0);
-        scope.set_trigger_probe(Probe::parse("UIO1").unwrap());
+        // AO1 is first, but UIO1 has twice its period.
         let picture = scope.picture(&recording(97.6, 96_000));
         assert_eq!(picture.trigger_channel, 1);
         assert_eq!(picture.level, Some(0.5));
-        // The square has twice the sine's period.
         let period = picture.period.unwrap() * 48_000.0;
         assert!((period - 195.2).abs() <= 1.0, "period {}", period);
+    }
+
+    /// A 3 Hz square on UIO1, and FF.0 toggling on each of its rising edges,
+    /// like the event counter of v6.
+    fn counter(seconds: f64) -> Recording {
+        let rate = 48_000.0;
+        let probes = vec![Probe::parse("UIO1").unwrap(), Probe::parse("FF.0").unwrap()];
+        let mut recording = Recording::new(probes, rate);
+        let half = rate / 6.0;
+        for i in 0..(seconds * rate) as usize {
+            let uio1 = (i as f64 / half) as usize % 2 == 1;
+            // Rising edges of UIO1 happen at odd half periods.
+            let edges = ((i as f64 / half) as usize).div_ceil(2);
+            recording.push([uio1 as u8 as f32, (edges % 2) as f32]);
+        }
+        recording
+    }
+
+    /// The picture's traces from its start, rounded to whole samples.
+    fn shown(picture: &Picture) -> Vec<Vec<f64>> {
+        let start = picture.start.round() as usize;
+        let end = start + picture.window as usize;
+        picture
+            .traces
+            .iter()
+            .map(|trace| trace[start..end].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn a_slow_time_base_still_triggers() {
+        let mut scope = Scope::new(48_000.0);
+        scope.set_per_div(0.5);
+        let picture = scope.picture(&counter(15.0));
+        assert!(picture.triggered, "500 ms/div has to trigger too");
+    }
+
+    #[test]
+    fn a_counter_bit_stands_still_next_to_its_pin() {
+        let mut scope = Scope::new(48_000.0);
+        let one = scope.picture(&counter(6.0));
+        // A third of a period later, as the next frame might be.
+        let two = scope.picture(&counter(6.0 + 1.0 / 9.0));
+        let three = scope.picture(&counter(6.0 + 1.0 / 3.0));
+        assert!(one.triggered && two.triggered && three.triggered);
+        // Triggered on FF.0, the slower one, so both lanes repeat exactly.
+        assert_eq!(one.trigger_channel, 1);
+        assert_eq!(shown(&one), shown(&two));
+        assert_eq!(shown(&one), shown(&three));
     }
 
     #[test]
