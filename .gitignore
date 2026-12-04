@@ -4,3 +4,4 @@ release/
 result
 result-lib
 .direnv
+binaries/

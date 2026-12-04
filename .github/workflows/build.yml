@@ -18,27 +18,41 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Statically linked against musl, so they run on any Linux regardless of the glibc version
           - os: ubuntu-latest
-            bin: 2a-emulator
-            artifact: 2a-emulator-x86_64-pc-linux-gnu
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          # Static C runtime, so that no Visual C++ redistributable is needed.
+          # Windows on ARM runs this binary as well.
           - os: windows-latest
-            bin: 2a-emulator.exe
-            artifact: 2a-emulator-x86_64-pc-windows-msvc.exe
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+            rustflags: -C target-feature=+crt-static
+          # Apple Silicon and Intel
           - os: macos-latest
-            bin: 2a-emulator
-            artifact: 2a-emulator-aarch64-apple-darwin
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      ARTIFACT: 2a-emulator-${{ matrix.target }}${{ matrix.ext }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked --release
-      - run: mkdir binaries && cp target/release/${{ matrix.bin }} binaries/${{ matrix.artifact }}
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: mkdir binaries && cp "target/${{ matrix.target }}/release/2a-emulator${{ matrix.ext }}" "binaries/$ARTIFACT"
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: binaries/${{ matrix.artifact }}
+          name: ${{ env.ARTIFACT }}
+          path: binaries/${{ env.ARTIFACT }}
   release:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
