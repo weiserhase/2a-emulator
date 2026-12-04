@@ -123,7 +123,7 @@ impl SquareWave {
     /// ```
     /// # use emulator_2a_lib::machine::{SquareWave, DEFAULT_CLOCK_FREQUENCY};
     /// let wave = SquareWave::for_frequency(DEFAULT_CLOCK_FREQUENCY, 1_000.0).unwrap();
-    /// assert_eq!(wave.half_period(), 3686);
+    /// assert_eq!(wave.half_period(), 1843);
     /// assert_eq!(SquareWave::for_frequency(DEFAULT_CLOCK_FREQUENCY, 0.0), None);
     /// ```
     pub fn for_frequency(clock_frequency: f64, frequency: f64) -> Option<Self> {

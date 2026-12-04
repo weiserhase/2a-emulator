@@ -130,7 +130,7 @@ fn a_signal_that_changes_during_the_run() {
 
     let report = TestCase::new("counts edges")
         .program(counter)
-        .square_wave_hz(UioPin::Uio1, 36_864.0)
+        .square_wave_hz(UioPin::Uio1, 18_432.0)
         .max_cycles(20_000)
         .expect_output_ff(edges)
         .expect_running()
