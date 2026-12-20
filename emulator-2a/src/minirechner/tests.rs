@@ -8,13 +8,22 @@ use std::collections::VecDeque;
 struct Mock {
     written: Vec<u8>,
     replies: VecDeque<u8>,
+    /// Answer like a healthy [`BoardInfo::assumed`] board, without a script.
+    healthy: bool,
 }
 
 impl Mock {
+    fn healthy() -> Self {
+        Mock {
+            healthy: true,
+            ..Mock::default()
+        }
+    }
     fn replying(chunks: &[Vec<u8>]) -> Self {
         Mock {
             written: vec![],
             replies: chunks.iter().flatten().copied().collect(),
+            healthy: false,
         }
     }
 }
@@ -25,6 +34,10 @@ impl Transport for Mock {
         Ok(())
     }
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        if self.healthy {
+            assumed_reply(buf);
+            return Ok(());
+        }
         if self.replies.len() < buf.len() {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -93,9 +106,17 @@ fn board_replies() -> Vec<Vec<u8>> {
         ok(),
         with_checksum2(lengths),
         ok(),
+        with_checksum2(fpga.clone()),
+        // Before reading the instruction set version: status again.
+        ok(),
         with_checksum2(fpga),
+        ok(),
+        with_checksum2(vec![0x00, 0x04, 0x00, 0x00]),
     ]
 }
+
+/// Index of the first FPGA status in [`board_replies`].
+const FPGA_REPLY: usize = 10;
 
 #[test]
 fn checksums_match_mcontrol() {
@@ -141,20 +162,27 @@ fn connect_reads_the_board() {
         })
     );
     assert!(info.has_memsize_limits());
+    assert_eq!(info.status_lengths, [0, 0, 0, 0, 0, 64, 0]);
+    assert_eq!(info.microprogram_version, Some(0x0400));
+    assert_eq!(info.instruction_set(), 0x04);
     assert_eq!(info.to_string(), "Minirechner 2a 1.3.7.0, firmware 0.6.4.0");
     let written = board.into_transport().written;
     assert_eq!(
         &written[..10],
         &[0x00, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x9F, 0x60, 0xA0, 0x5F]
     );
-    // The FPGA status is read on its own, mask bit 6.
-    assert!(written.ends_with(&[0xA7, 0x40, 0x00, 0x00, 0x00, checksum1(&[0xA7, 0x40])]));
+    // This board only has an FPGA status (mask bit 6), no extended data.
+    // The last word of the microprogram is read after another status.
+    let status = Frame::short(&[0xA7, 0x40, 0x00, 0x00, 0x00]);
+    let dump = Frame::short(&[0xCE, 0xB0, 0xFF, 0x01, 0x00, 0x01, 0x00]);
+    let end = [status.as_bytes(), status.as_bytes(), dump.as_bytes()].concat();
+    assert!(written.ends_with(&end));
 }
 
 #[test]
 fn connect_rejects_other_designs() {
     let mut replies = board_replies();
-    let fpga = replies.last_mut().unwrap();
+    let fpga = &mut replies[FPGA_REPLY];
     fpga[18] = 0x01; // Minirechner 2i
     *fpga = with_checksum2(fpga[..64].to_vec());
     assert!(matches!(
@@ -245,14 +273,25 @@ fn bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+/// A whole mcontrol session, recorded on a simulated board: connecting and
+/// uploading must send the same bytes, given the same replies.
 #[test]
-fn upload_matches_mcontrol_asm_run() {
+fn connect_and_upload_match_mcontrol_init_and_asm_run() {
+    let log = include_str!("mcontrol-asm-run.log");
+    let direction = |prefix: &str| -> Vec<u8> {
+        log.lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .flat_map(bytes)
+            .collect()
+    };
     // programs/09-jr.asm
     let program = compile_source(
         "#! mrasm\n\n    CLR R0\nLOOP:\n    INC R0\n    ST (0xFF), R0\n    JR LOOP\n",
     )
     .unwrap();
-    let mut board = Minirechner::assume(Mock::replying(&vec![ok(); 8]), BoardInfo::assumed());
+    let mut board = Minirechner::connect(Mock::replying(&[direction("<- ")])).unwrap();
+    assert_eq!(board.info().buffer_len, 36);
+    assert_eq!(board.info().status_lengths, [7, 0, 0, 0, 0, 64, 0]);
     Upload {
         program: Some(&program),
         microprogram: None,
@@ -260,19 +299,31 @@ fn upload_matches_mcontrol_asm_run() {
     }
     .perform(&mut board)
     .unwrap();
-    // What mcontrol 0.7.4.1 sent for `asm run 09-jr.asm` after `init`, from
-    // its log file, without the board status reads in between.
-    let mcontrol = bytes(
-        "CD 06 37 F5 80 44 06 D7 00
-         CC E0 00 00 53
-         CC C0 00 07 6C
-         CD 72 32 8E 00 00 00 0D 00
-         CB 58 01 F0 00 00 EB 00 0D 00
-         CD 72 32 8E 00 00 00 0D 00
-         CB 18 01 07 00 00 14 04 44 F0 1F FF 20 FA 7D 03
-         CC C0 00 04 6F",
+    let mock = board.into_transport();
+    assert!(mock.replies.is_empty(), "not everything was read");
+    assert_eq!(hex(&mock.written), hex(&direction("-> ")));
+}
+
+#[test]
+fn a_lost_design_stops_the_upload() {
+    let program = compile_source("#! mrasm\nSTOP\n").unwrap();
+    // The status says "FPGA on, not configured".
+    let mut status = vec![0; 71];
+    status[9] = 0x01;
+    let replies = [ok(), with_checksum2(status)];
+    let mut board = Minirechner::assume(Mock::replying(&replies), BoardInfo::assumed());
+    let result = Upload {
+        program: Some(&program),
+        microprogram: None,
+        run: false,
+    }
+    .perform(&mut board);
+    assert!(matches!(result, Err(LoadError::FpgaNotConfigured)));
+    // Nothing but the status request was sent.
+    assert_eq!(
+        board.into_transport().written,
+        Frame::short(&[0xA7, 0x42, 0x00, 0x7A, 0x00]).as_bytes()
     );
-    assert_eq!(board.into_transport().written, mcontrol);
 }
 
 #[test]
@@ -341,7 +392,7 @@ fn old_designs_get_no_memory_limits() {
     let program = compile_source("#! mrasm\nSTOP\n").unwrap();
     let mut info = BoardInfo::assumed();
     info.design_version = 0x1360;
-    let mut board = Minirechner::assume(Mock::replying(&vec![ok(); 20]), info);
+    let mut board = Minirechner::assume(Mock::healthy(), info);
     Upload {
         program: Some(&program),
         microprogram: None,
@@ -349,11 +400,17 @@ fn old_designs_get_no_memory_limits() {
     }
     .perform(&mut board)
     .unwrap();
+    // Status, status, CPU reset: no CD 06 37 for the error controller.
     let written = board.into_transport().written;
-    assert_eq!(
-        &written[..5],
-        Frame::short(&[0xCC, 0xC0, 0x00, 0x07]).as_bytes()
-    );
+    let expected = [
+        Frame::short(&[0xA7, 0x42, 0x00, 0x7A, 0x00]),
+        Frame::short(&[0xA7, 0x42, 0x00, 0x00, 0x00]),
+        Frame::short(&[0xCC, 0xC0, 0x00, 0x07]),
+    ]
+    .iter()
+    .flat_map(|frame| frame.as_bytes().to_vec())
+    .collect::<Vec<u8>>();
+    assert_eq!(&written[..expected.len()], &expected[..]);
 }
 
 #[test]
