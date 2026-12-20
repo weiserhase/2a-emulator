@@ -472,3 +472,25 @@ fn microprogram_errors_name_the_line() {
     let err = "0b102\n".parse::<Microprogram>().unwrap_err();
     assert_eq!(err.line, 1);
 }
+
+#[test]
+fn the_first_port_that_connects_is_the_board() {
+    let tried = vec![
+        ("a".to_string(), Err(LoadError::Timeout { command: 0x9F })),
+        ("b".to_string(), Ok(1)),
+        ("c".to_string(), Ok(2)),
+    ];
+    assert!(matches!(first_board(tried), Ok((1, port)) if port == "b"));
+}
+
+#[test]
+fn no_board_names_every_port_that_was_tried() {
+    let tried: Vec<(String, Result<(), LoadError>)> = vec![
+        ("a".to_string(), Err(LoadError::Timeout { command: 0x9F })),
+        ("b".to_string(), Err(LoadError::FpgaOff)),
+    ];
+    let message = first_board(tried).unwrap_err().to_string();
+    assert!(message.contains("a: No answer") && message.contains("b: The FPGA is switched off"));
+    let none: Vec<(String, Result<(), LoadError>)> = Vec::new();
+    assert!(matches!(first_board(none), Err(LoadError::NoPort)));
+}

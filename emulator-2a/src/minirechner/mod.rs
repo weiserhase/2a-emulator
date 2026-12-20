@@ -92,6 +92,12 @@ pub enum LoadError {
     Io(#[source] io::Error),
     #[error("The serial port could not be opened: {_0}")]
     Open(String),
+    #[error(
+        "No USB serial port found. Is the board plugged in? Otherwise name the port with --port"
+    )]
+    NoPort,
+    #[error("No Minirechner answered on a USB serial port:{}", .0.iter().map(|(port, err)| format!("\n  {}: {}", port, err)).collect::<String>())]
+    NoBoard(Vec<(String, LoadError)>),
     #[error("No answer from the controller to command {command:02X}. Is the board connected and switched on?")]
     Timeout { command: u8 },
     #[error("The controller's answer to command {command:02X} has a wrong checksum")]
@@ -937,6 +943,55 @@ impl SerialTransport {
             .open()
             .map(SerialTransport)
             .map_err(|err| LoadError::Open(format!("{}: {}", path, err)))
+    }
+}
+
+/// Pick the board out of the tried ports: the first one that connected, or
+/// why none did.
+fn first_board<B>(
+    tried: impl IntoIterator<Item = (String, Result<B, LoadError>)>,
+) -> Result<(B, String), LoadError> {
+    let mut failed = Vec::new();
+    for (port, result) in tried {
+        match result {
+            Ok(board) => return Ok((board, port)),
+            Err(err) => failed.push((port, err)),
+        }
+    }
+    if failed.is_empty() {
+        Err(LoadError::NoPort)
+    } else {
+        Err(LoadError::NoBoard(failed))
+    }
+}
+
+/// Find the board without being told its port.
+///
+/// Every USB serial port gets the same handshake as in
+/// [`Minirechner::connect`], which only reads. The first port that answers
+/// like a Minirechner is used. Other serial ports are never opened.
+pub fn find_board() -> Result<(Minirechner<SerialTransport>, String), LoadError> {
+    let mut ports: Vec<String> = serialport::available_ports()
+        .map_err(|err| LoadError::Open(err.to_string()))?
+        .into_iter()
+        .filter(|port| matches!(port.port_type, serialport::SerialPortType::UsbPort(_)))
+        .map(|port| port.port_name)
+        .collect();
+    ports.sort();
+    first_board(ports.into_iter().map(|port| {
+        let board = SerialTransport::open(&port).and_then(Minirechner::connect);
+        (port, board)
+    }))
+}
+
+/// Connect to the board on `port`, or find it if no port is given.
+pub fn open_board(port: Option<&str>) -> Result<(Minirechner<SerialTransport>, String), LoadError> {
+    match port {
+        Some(port) => Ok((
+            Minirechner::connect(SerialTransport::open(port)?)?,
+            port.to_string(),
+        )),
+        None => find_board(),
     }
 }
 
