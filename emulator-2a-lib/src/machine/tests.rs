@@ -103,6 +103,11 @@ proptest! {
         let compiled = Translator::compile(&asm);
         let mut machine = Machine::new(MachineConfig::default());
         machine.load(compiled);
+        // The CPU is held in reset for a few clocks after the load, and the
+        // reset clears the registers. Set them once the first word runs.
+        while *machine.microprogram_word() != MicroprogramRam::CONTENT[0] {
+            machine.raw_mut().trigger_clock_edge();
+        }
         // Set the registers to some value
         machine.raw_mut().registers_mut().set(RegisterNumber::R0, reg_val);
         machine.raw_mut().registers_mut().set(RegisterNumber::R1, reg_val);
@@ -129,6 +134,11 @@ proptest! {
         let mut machine = Machine::new(MachineConfig::default());
         println!("Code:\n'''\n{}\n'''", compiled);
         machine.load(compiled);
+        // The CPU is held in reset for a few clocks after the load, and the
+        // reset clears the registers. Set them once the first word runs.
+        while *machine.microprogram_word() != MicroprogramRam::CONTENT[0] {
+            machine.raw_mut().trigger_clock_edge();
+        }
         // Set some register to some value
         machine.raw_mut().registers_mut().set(reg.into(), reg_val);
         println!("Registers: {:#?}", machine.registers());
@@ -338,16 +348,17 @@ fn program_counter_supervision_works_for_set_programsize() {
 fn program_counter_halts_when_it_reaches_the_io_area() {
     // A NOP slide through all 240 bytes of RAM. Fetching the NOP at 0xEF moves
     // the PC to 0xF0, into the I/O area, which halts the hardware right away.
-    // This is the hardware's own check, so it needs no strict mode.
+    // This is the hardware's own check, so it needs no strict mode. The first
+    // 3 clocks are the reset: 2 stretched reset clocks and the empty word.
     run! {
         path = "../testing/programs/20-programsize-zero.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(719);
+        config = RunnerConfigBuilder::default().with_max_cycles(722);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::Running);
     }
     run! {
         path = "../testing/programs/20-programsize-zero.asm";
-        config = RunnerConfigBuilder::default().with_max_cycles(720);
+        config = RunnerConfigBuilder::default().with_max_cycles(723);
         expect = RunExpectationsBuilder::default()
             .expect_state(State::ErrorStopped);
     }
@@ -819,4 +830,220 @@ LOOP:
         "expected roughly 100 timer interrupts, counted {}",
         counted
     );
+}
+
+// ---------------------------------------------------------------------------
+// Behaviour of the hardware (MR2a v1.3.6.1 schematics), see
+// docs/minirechner/findings/cycle-accuracy*.md. The clock numbers were taken
+// from a clock-level model of the schematics, run in lockstep with this
+// emulator (docs/minirechner/work/cycle/lockstep.py).
+// ---------------------------------------------------------------------------
+
+/// A machine with `image` in RAM, right after the reset, with key edge
+/// interrupts enabled in the MICR.
+fn machine_with(image: &[(u8, &str)]) -> Machine {
+    let mut machine = Machine::new(MachineConfig::default());
+    machine.master_reset();
+    for (start, hex) in image {
+        let hex: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+        for (i, at) in (0..hex.len()).step_by(2).enumerate() {
+            let byte = u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+            machine.raw_mut().bus_mut().memory_mut()[*start as usize + i] = byte;
+        }
+    }
+    machine.raw_mut().bus_mut().write(0xF9, 0x01);
+    machine
+}
+
+/// Clock until the machine halts, failing after `limit` clocks.
+fn clock_until_halt(machine: &mut Machine, limit: usize) {
+    for _ in 0..limit {
+        if machine.state() != State::Running {
+            return;
+        }
+        machine.raw_mut().trigger_clock_edge();
+    }
+    panic!("the machine did not halt within {limit} clocks");
+}
+
+/// The clocks the reset takes before word 0.0 runs.
+const RESET_CLOCKS: usize = 3;
+
+#[test]
+fn mul_keeps_an_overflow_in_the_carry() {
+    // MOV R0,3 ; MOV R1,0x80 ; MUL R0,R1 ; STOP
+    let mut machine = machine_with(&[(0, "FB0310 FB8011 B4 01")]);
+    clock_until_halt(&mut machine, 200);
+    assert_eq!(machine.registers()[RegisterNumber::R0], 0x80);
+    assert!(machine.registers().carry_flag(), "3 * 0x80 overflows");
+}
+
+#[test]
+fn the_flag_register_bits_7_to_4_read_zero() {
+    // LDSP 0xE0 ; EI ; PUSH F ; POP R0 ; DI ; STOP
+    let mut machine = machine_with(&[(0, "FBE040 08 18 14 0C 01")]);
+    clock_until_halt(&mut machine, 200);
+    assert_eq!(machine.registers()[RegisterNumber::R0], 0x0C);
+}
+
+#[test]
+fn ldfr_takes_only_ie_from_its_operand() {
+    // C, Z and N come from the ALU, which passes the operand through.
+    for (operand, flags) in [
+        (0x00, 0x02),
+        (0x01, 0x00),
+        (0x05, 0x00),
+        (0x84, 0x04),
+        (0x08, 0x08),
+    ] {
+        // LDSP 0xE0 ; LDFR operand ; STOP
+        let program = format!("FBE040 FB{operand:02X}44 01");
+        let mut machine = machine_with(&[(0, program.as_str())]);
+        clock_until_halt(&mut machine, 200);
+        assert_eq!(
+            machine.registers()[RegisterNumber::R4],
+            flags,
+            "LDFR 0x{operand:02X}"
+        );
+    }
+}
+
+#[test]
+fn stope_and_stop_leave_the_pc_on_the_stop_byte_and_continue() {
+    // NOP ; STOPE ; NOP ; STOP
+    let mut machine = machine_with(&[(0, "02 00 02 01")]);
+    clock_until_halt(&mut machine, 100);
+    assert_eq!(machine.state(), State::ErrorStopped);
+    assert_eq!(machine.registers()[RegisterNumber::R3], 0x01);
+    machine.trigger_key_continue();
+    assert_eq!(machine.state(), State::Running);
+    clock_until_halt(&mut machine, 100);
+    assert_eq!(machine.state(), State::Stopped);
+    assert_eq!(machine.registers()[RegisterNumber::R3], 0x03);
+}
+
+#[test]
+fn an_error_stop_cannot_be_continued() {
+    // LDSP 0xF0: the SP points into the I/O area.
+    let mut machine = machine_with(&[(0, "FBF040 02")]);
+    clock_until_halt(&mut machine, 100);
+    assert_eq!(machine.state(), State::ErrorStopped);
+    machine.trigger_key_continue();
+    for _ in 0..20 {
+        machine.raw_mut().trigger_clock_edge();
+    }
+    assert_eq!(machine.state(), State::ErrorStopped);
+}
+
+#[test]
+fn every_bus_access_takes_two_clocks() {
+    // LOOP: ST (0xFF),R0 ; COM R0 ; JR LOOP
+    // ST (0xFF),R0 = 10 clocks (3 bus accesses), COM = 3, JR taken = 5.
+    let mut machine = machine_with(&[(0, "F01FFF 30 20FA")]);
+    let mut changes = vec![];
+    let mut last = machine.bus().output_ff();
+    for clock in 0..200 {
+        machine.raw_mut().trigger_clock_edge();
+        if machine.bus().output_ff() != last {
+            last = machine.bus().output_ff();
+            changes.push(clock);
+        }
+    }
+    let periods: Vec<_> = changes.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(periods.len() > 3);
+    assert!(periods.iter().all(|p| *p == 18), "{periods:?}");
+}
+
+#[test]
+fn a_reset_takes_three_clocks_before_word_0_0() {
+    let mut machine = machine_with(&[(0, "02")]);
+    for _ in 0..RESET_CLOCKS {
+        assert_ne!(*machine.microprogram_word(), MicroprogramRam::CONTENT[0]);
+        machine.raw_mut().trigger_clock_edge();
+    }
+    assert_eq!(*machine.microprogram_word(), MicroprogramRam::CONTENT[0]);
+}
+
+/// Count the interrupt entries (microword 0.16) in `clocks` clocks, with key
+/// edges before the given clocks (counted from word 0.0).
+fn interrupt_entries(image: &[(u8, &str)], clocks: usize, edges: &[usize]) -> usize {
+    let mut machine = machine_with(image);
+    let mut entries = 0;
+    for clock in 1..=RESET_CLOCKS + clocks {
+        if clock > RESET_CLOCKS && edges.contains(&(clock - RESET_CLOCKS)) {
+            machine.trigger_key_interrupt();
+        }
+        let before = machine.microprogram_address();
+        machine.raw_mut().trigger_clock_edge();
+        if machine.microprogram_address() == 16 && before != 16 {
+            entries += 1;
+        }
+    }
+    entries
+}
+
+#[test]
+fn ldfr_checks_for_an_interrupt_with_the_old_ie() {
+    // 00 JR 0x10 ; 02 ISR: INC R2 ; RETI ; 10 LDSP 0xE0 ; LDFR 0x08 ; NOP ; STOP
+    let image = [
+        (0x00, "200E"),
+        (0x02, "462C"),
+        (0x10, "FBE040 FB0844 02 01"),
+    ];
+    // An edge during LDFR is tested with IE still 0, and thrown away.
+    assert_eq!(interrupt_entries(&image, 70, &[18]), 0);
+    // An edge after LDFR's interrupt test is taken after the NOP.
+    assert_eq!(interrupt_entries(&image, 70, &[24]), 1);
+}
+
+#[test]
+fn an_edge_in_the_clock_after_an_accepted_interrupt_is_lost() {
+    // 00 JR 0x10 ; 02 ISR: RETI ; 10 LDSP 0xE0 ; EI ; LOOP: NOP ; JR LOOP
+    let image = [(0x00, "200E"), (0x02, "2C"), (0x10, "FBE040 08 02 20FD")];
+    assert_eq!(interrupt_entries(&image, 110, &[30, 35]), 1);
+    assert_eq!(interrupt_entries(&image, 110, &[30, 36]), 2);
+}
+
+#[test]
+fn reti_is_decoded_from_0x2c_to_0x2f() {
+    for opcode in 0x2C..=0x2F_u8 {
+        // 00 JR 0x10 ; 02 ISR: INC R2 ; RETI ; 10 LDSP 0xE0 ; EI ; LOOP: JR LOOP
+        let isr = format!("46{opcode:02X}");
+        let mut machine = machine_with(&[(0x00, "200E"), (0x02, &isr), (0x10, "FBE040 08 20FE")]);
+        for _ in 0..40 {
+            machine.raw_mut().trigger_clock_edge();
+        }
+        machine.trigger_key_interrupt();
+        assert!(MISR::from_bits_truncate(machine.bus().read(0xF9))
+            .contains(MISR::KEY_INTERRUPT_PENDING));
+        for _ in 0..60 {
+            machine.raw_mut().trigger_clock_edge();
+        }
+        assert_eq!(
+            machine.registers()[RegisterNumber::R2],
+            1,
+            "opcode 0x{opcode:02X}"
+        );
+        assert!(
+            !MISR::from_bits_truncate(machine.bus().read(0xF9))
+                .contains(MISR::KEY_INTERRUPT_PENDING),
+            "opcode 0x{opcode:02X} should clear the MISR"
+        );
+    }
+}
+
+#[test]
+fn loading_a_program_keeps_the_inputs_and_master_reset_resets_the_board() {
+    let mut machine = Machine::new(MachineConfig::default());
+    machine.set_input_fc(0x42);
+    machine.raw_mut().bus_mut().write(0xF0, 0x55);
+    machine.load(compile!("#! mrasm\n    STOP\n"));
+    assert_eq!(
+        machine.bus().read(0xFC),
+        0x42,
+        "an upload is only a CPU reset"
+    );
+    machine.master_reset();
+    assert_eq!(machine.bus().read(0xFC), 0x00);
+    assert_eq!(*machine.bus().board().digital_output1(), 0x00);
 }

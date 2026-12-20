@@ -131,7 +131,12 @@ impl AluOutput {
         let b = input.input_b;
         let carry_in = input.carry_in;
         let (out, carry_out) = match function {
-            AluSelect::ADDH => a.overflowing_add(b),
+            AluSelect::ADDH => {
+                // The carry is sticky: once set, it stays set (MUL uses this to
+                // remember an overflow).
+                let (o, c) = a.overflowing_add(b);
+                (o, c || carry_in)
+            }
             AluSelect::A => (a, false),
             AluSelect::NOR => (!(a | b), false),
             AluSelect::ZERO => (0, false),
@@ -222,6 +227,16 @@ impl Default for AluSelect {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn addh_keeps_the_carry() {
+        let held = AluOutput::from_input(&AluInput::new(1, 2, true), &AluSelect::ADDH);
+        assert_eq!((held.output(), held.carry_out()), (3, true));
+        let overflow = AluOutput::from_input(&AluInput::new(0x80, 0x80, false), &AluSelect::ADDH);
+        assert_eq!((overflow.output(), overflow.carry_out()), (0, true));
+        let none = AluOutput::from_input(&AluInput::new(1, 2, false), &AluSelect::ADDH);
+        assert!(!none.carry_out());
+    }
 
     proptest! {
         #[test]

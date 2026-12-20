@@ -34,7 +34,7 @@ fn only_failure(report: &super::CaseReport) -> &super::AssertionReport {
 // Run-loop semantics
 // ---------------------------------------------------------------------------
 
-/// Counts up in R0 forever, writing each value to FF. 17 cycles per iteration.
+/// Counts up in R0 forever, writing each value to FF. 18 cycles per iteration.
 fn counter() -> super::Program {
     super::Program::file(fixture!("21-simple-counter.asm"))
 }
@@ -377,7 +377,7 @@ fn stack_expectations_hold_and_fail_correctly() {
 
 #[test]
 fn cycle_expectations_hold_and_fail_correctly() {
-    // The counter writes FF every 17 cycles.
+    // The counter writes FF every 18 cycles.
     let case = || TestCase::new("counts").program(counter());
 
     let exact = case().max_cycles(17).expect_cycles(17).run();

@@ -21,7 +21,7 @@ const INFO_STATE: (&str, &str) = ("State:", "");
 /// ```text
 /// ━╸Info╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 /// Program:     11-simple-addition.asm
-/// Frequency:                  7.41MHz
+/// Frequency:                  3.69MHz
 /// Measured Frequency:          0.00Hz
 /// State:                      Running
 /// ```

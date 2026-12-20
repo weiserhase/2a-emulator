@@ -375,7 +375,8 @@ impl Machine {
         I: Iterator<Item = &'a u8>,
     {
         trace!("Loading bytes into memory");
-        self.master_reset();
+        self.cpu_reset();
+        self.raw_mut().bus_mut().reset_ram();
         bytes.enumerate().for_each(|(address, byte)| {
             self.raw_mut().bus_mut().memory_mut()[address] = *byte;
         });
@@ -383,14 +384,15 @@ impl Machine {
 
     /// Load the given program into the machine.
     ///
-    /// This will:
-    /// - Reset the machine
-    /// - Fill the memory
+    /// This does what an upload to the board does (`mcontrol`'s `asm write`):
+    /// - Reset the CPU. It is no master reset, so the input ports, the timer
+    ///   configuration and the MR2DA2 keep their state.
+    /// - Clear the memory and fill it with the program
     /// - Set the maximum stacksize
     /// - Set the maximum program counter value (the programsize)
     pub fn load(&mut self, program: ByteCode) {
         trace!("Loading new program");
-        self.master_reset();
+        self.cpu_reset();
         self.raw_mut().bus_mut().reset_ram();
         trace!("Loading bytes into memory");
         program.bytes().enumerate().for_each(|(address, byte)| {

@@ -30,7 +30,7 @@ pub const HEADER_HEIGHT: u16 = 1;
 /// ```text
 /// ━╸Info╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 /// Program:     11-simple-addition.asm
-/// Frequency:                  7.41MHz
+/// Frequency:                  3.69MHz
 /// Measured Frequency:          0.00Hz
 /// State:                      Running
 /// ━╸Program╺━━━━━━━━━━━━━━━━━━━━━━━━━

@@ -243,9 +243,10 @@ fn jmp_indirect_is_a_jump_table() {
 
 // ------------------------------------------------------------------ timing --
 
-/// Cycles the program needs, minus the 3 cycles of the trailing `STOP`.
+/// Cycles the program needs, minus what a program of only `STOP` needs: the
+/// reset, and fetching the trailing `STOP`.
 fn cycles_without_stop(name: &str, program: &str) -> usize {
-    run(name, program).cycles - 3
+    run(name, program).cycles - run("STOP only", "#! mrasm\n    STOP\n").cycles
 }
 
 #[test]

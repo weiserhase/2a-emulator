@@ -1,4 +1,21 @@
 //! The actual emulated machine.
+//!
+//! The CPU is emulated edge by edge, following the MR2a v1.3.6.1 schematics
+//! (sheets `cpu`, `control`, `lfd8c`, `mpram`, `data`, `reg8x8`, `fd8flg`,
+//! `cpubusctr`). One call of [`RawMachine::trigger_clock_edge`] is one full CPU
+//! clock: the rising edge, then the falling edge. That is what one press and
+//! release of the CLK key does on the board in clock-step mode.
+//!
+//! - **Rising edge:** the synchronous microprogram RAM loads the next word, the
+//!   register file and the flag register take the ALU result of the old word,
+//!   the opcode register loads, and the bus controller's wait flip-flop toggles.
+//!   Nothing of this happens while the CPU waits (`WAITST`): during the first
+//!   clock of every bus access, while a `STOP`/`STOPE` opcode is decoded, and
+//!   while the PC or the SP points into the I/O area (`ERR`).
+//! - **Falling edge:** data from the bus is sampled into `MEMDI`, and a write
+//!   strobe that ends latches its data into RAM or the I/O device.
+//!
+//! The analysis this follows is in `docs/minirechner/findings/cycle-accuracy*.md`.
 
 use log::{trace, warn};
 #[cfg(test)]
@@ -23,22 +40,23 @@ pub use signals::Signals;
 #[cfg_attr(test, derive(Arbitrary))]
 pub struct Interrupt;
 
-/// A waiting memory action.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(test, derive(Arbitrary))]
-pub struct MemoryWait;
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(test, derive(Arbitrary))]
-pub struct FlagWrite;
-
 /// State of the machine.
+///
+/// On the hardware the clock keeps running in every state: a halted CPU simply
+/// waits. The state is therefore derived from the CPU's signals rather than
+/// stored.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[cfg_attr(test, derive(Arbitrary))]
 pub enum State {
-    /// Machine stopped regularly.
+    /// The CPU fetched a `STOP` (0x01) opcode and waits for the CONTINUE key.
     Stopped,
-    /// Machine halted after an error.
+    /// One of:
+    /// - The CPU fetched a `STOPE` (0x00) opcode. The board blinks the PC.
+    ///   The CONTINUE key goes on, as after `STOP`.
+    /// - The PC or the SP points into the I/O area at `0xF0` and above (the
+    ///   hardware's `ERR` signal). Only a reset leaves this.
+    /// - The emulator halted on a [`SupervisionWarning`] in strict mode. Only
+    ///   a reset leaves this.
     ErrorStopped,
     /// Machine is running.
     Running,
@@ -101,29 +119,50 @@ impl fmt::Display for SupervisionWarning {
     }
 }
 
+/// The opcode register is cleared to this value (`lfd8c`), which decodes as a NOP.
+const OPCODE_CLEARED: u8 = 0x02;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawMachine {
-    /// Keeping track of the address and content of the microprogram ram.
+    /// The microprogram RAM. Its address is the one of the word in [`Self::word`]
+    /// (`MPAD`).
     microprogram_ram: MicroprogramRam,
+    /// The microinstruction register `MPD`. It holds the empty word while the
+    /// CPU is in reset, and for one clock after it.
+    word: Word,
     /// The register block. Containing the 8 registers.
     register: Register,
-    /// The register containing the currently executed [`Instruction`].
+    /// The opcode as the rest of the CPU sees it (`lfd8c` output Q).
+    ///
+    /// The opcode register is transparent: while a fetch word is current, it
+    /// shows the byte on the bus, before the fetch is committed. It is cleared
+    /// to 0x02 by a reset, by the `clr` words and by the CONTINUE key.
     instruction_register: InstructionRegister,
+    /// The stored half of the opcode register (`lfd8c` FQ).
+    opcode_latch: u8,
     /// The state of the bus.
     bus: Bus,
-    /// Do we have any pending register writes?
-    pending_register_write: Option<RegisterNumber>,
-    /// Do we have to update the flag register?
-    pending_flag_write: Option<FlagWrite>,
-    /// Do we have a pending edge interrupt?
+    /// The data register `MEMDI`: the bus data sampled at the last falling edge
+    /// of a read access.
+    memdi: u8,
+    /// `cpubusctr` FF1: set in the second clock of a bus access. Every access
+    /// takes two clocks, whatever the address.
+    bus_second_clock: bool,
+    /// `cpubusctr` DEVWS: the write strobe. The write takes effect when it ends.
+    write_strobe: bool,
+    /// The edge interrupt flip-flop `IFQ`.
     pending_edge_interrupt: Option<Interrupt>,
-    /// Is the level interrupt alive?
+    /// `control` FDE: clears `IFQ` for one clock after an interrupt test found
+    /// it set. An edge arriving in that clock is lost.
+    interrupt_clear: bool,
+    /// The level interrupt input `INTL`.
     pending_level_interrupt: Option<Interrupt>,
-    /// Current state of the machine.
-    state: State,
-    /// Do we have to wait one cycle for the memory?
-    pending_wait_for_memory: Option<MemoryWait>,
-    /// Latest output of the ALU
+    /// The CONTINUE key synchroniser in `control`: FDC, FD, FD.
+    continue_sync: [bool; 3],
+    /// The reset stretcher in `cpubusctr` (two flip-flops). The CPU stays in
+    /// reset (`EXRES`) until both are set, i.e. for two clocks after a reset.
+    reset_stretch: [bool; 2],
+    /// Output of the ALU for the current word.
     alu_output: AluOutput,
     /// Stacksize, for stacksize supervision.
     stacksize: Stacksize,
@@ -133,74 +172,53 @@ pub struct RawMachine {
     strict_supervision: bool,
     /// The supervision warnings since the last reset, one of each kind.
     supervision_warnings: Vec<SupervisionWarning>,
-    /// Bus content from last cycle
-    last_bus_read: u8,
+    /// Halted by a [`SupervisionWarning`] in strict mode.
+    supervision_halt: bool,
 }
 
-#[derive(Debug)]
-#[must_use]
-struct MachineAfterRegWrite<'a>(&'a mut RawMachine);
-
-#[derive(Debug)]
-#[must_use]
-struct MachineAfterInstructionUpdate<'a>(&'a mut RawMachine);
-
-#[derive(Debug)]
-#[must_use]
-struct MachineAfterInterruptFetching<'a>(&'a mut RawMachine);
-
-#[derive(Debug)]
-#[must_use]
-struct MachineAfterWordUpdate<'a>(&'a mut RawMachine);
-
-/// Machine after having read from the memory.
-///
-/// First parameter is the machine, second is the data read from the bus.
-#[derive(Debug)]
-#[must_use]
-struct MachineAfterMemoryRead<'a>(&'a mut RawMachine);
-
-#[derive(Debug)]
-#[must_use]
-struct MachineAfterAluCalculations<'a>(&'a mut RawMachine);
+/// The values of the combinational logic before an edge.
+struct Settled {
+    busen: bool,
+    buswr: bool,
+    write_enable: bool,
+    flag_write: bool,
+    destination: RegisterNumber,
+    address: u8,
+    next_address: usize,
+    opcode: u8,
+    opcode_enable: bool,
+    opcode_clear: bool,
+    bus_wait: bool,
+    /// `GEN`: the CPU is not waiting, so this edge executes the word.
+    generate: bool,
+    interrupt_test: bool,
+}
 
 impl RawMachine {
-    /// Create a new machine in the default state.
-    ///
-    /// # Examples
-    /// TODO: Examples
+    /// Create a new machine. It is in the state right after a reset, see
+    /// [`RawMachine::cpu_reset`].
     pub const fn new() -> Self {
-        let microprogram_ram = MicroprogramRam::new();
-        let register = Register::new();
-        let instruction_register = InstructionRegister::new();
-        let pending_register_write = None;
-        let pending_flag_write = None;
-        let pending_edge_interrupt = None;
-        let pending_level_interrupt = None;
-        let pending_wait_for_memory = None;
-        let bus = Bus::new();
-        let stacksize = Stacksize::default();
-        let programsize = Programsize::default();
-        let state = State::Running;
-        let alu_output = AluOutput::default();
-        let last_bus_read = 0;
         RawMachine {
-            microprogram_ram,
-            register,
-            instruction_register,
-            bus,
-            pending_register_write,
-            pending_flag_write,
-            pending_edge_interrupt,
-            pending_level_interrupt,
-            state,
-            pending_wait_for_memory,
-            alu_output,
-            stacksize,
-            programsize,
+            microprogram_ram: MicroprogramRam::new(),
+            word: Word::empty(),
+            register: Register::new(),
+            instruction_register: InstructionRegister::new(),
+            opcode_latch: OPCODE_CLEARED,
+            bus: Bus::new(),
+            memdi: 0,
+            bus_second_clock: false,
+            write_strobe: false,
+            pending_edge_interrupt: None,
+            interrupt_clear: false,
+            pending_level_interrupt: None,
+            continue_sync: [false; 3],
+            reset_stretch: [false; 2],
+            alu_output: AluOutput::default(),
+            stacksize: Stacksize::default(),
+            programsize: Programsize::default(),
             strict_supervision: false,
             supervision_warnings: Vec::new(),
-            last_bus_read,
+            supervision_halt: false,
         }
     }
 
@@ -215,13 +233,38 @@ impl RawMachine {
     }
 
     /// State of the machine.
-    pub const fn state(&self) -> State {
-        self.state
+    pub fn state(&self) -> State {
+        if self.supervision_halt || self.is_error() {
+            State::ErrorStopped
+        } else if self.is_stop_decoded() && !self.is_continue_pending() {
+            // STOPE (0x00) blinks the PC on the board: an error stop, but one
+            // the CONTINUE key leaves like STOP (0x01).
+            if self.instruction_register.get_raw() == 0x00 {
+                State::ErrorStopped
+            } else {
+                State::Stopped
+            }
+        } else {
+            State::Running
+        }
     }
 
-    /// Get a reference to the currently executed opcode instruction.
+    /// Get a reference to the opcode the CPU currently works with.
+    ///
+    /// Like the LEDs on the board, this shows a newly fetched opcode as soon
+    /// as it is on the bus, before the fetch is committed.
     pub const fn word(&self) -> &Instruction {
         self.instruction_register.get()
+    }
+
+    /// The current microprogram word (`MPD`).
+    pub const fn microprogram_word(&self) -> &Word {
+        &self.word
+    }
+
+    /// The address of the current microprogram word (`MPAD`).
+    pub const fn microprogram_address(&self) -> usize {
+        self.microprogram_ram.get_address()
     }
 
     /// Get the maximum allowed stacksize, if set.
@@ -266,7 +309,7 @@ impl RawMachine {
         trace!("Key edge interrupt fired, checking control registers..");
         if self.bus.is_key_edge_int_enabled() {
             trace!("Key edge interrupt triggered successfully.");
-            self.pending_edge_interrupt = Some(Interrupt);
+            self.latch_edge_interrupt();
             // TODO: I don't actually know when this needs setting. See #34
             self.bus_mut()
                 .misr_mut()
@@ -278,12 +321,29 @@ impl RawMachine {
             .insert(MISR::KEY_INTERRUPT_REQUEST_ACTIVE);
     }
 
+    /// Set the edge interrupt flip-flop, unless it is held clear.
+    ///
+    /// `IFQ` is clocked by the interrupt edge itself, so an edge is never missed
+    /// because of the CPU clock. It is lost only during a reset and in the clock
+    /// after an interrupt test that found `IFQ` set.
+    fn latch_edge_interrupt(&mut self) {
+        if self.is_in_reset() || self.interrupt_clear {
+            trace!("Edge interrupt lost: the interrupt flip-flop is held clear");
+        } else {
+            self.pending_edge_interrupt = Some(Interrupt);
+        }
+    }
+
     /// Trigger the `CONTINUE` key.
     ///
-    /// This will move the state from [`State::Stopped`] -> [`State::Running`].
+    /// On the hardware this clears the opcode register for two clocks. A CPU
+    /// stopped by `STOP` (0x01) or `STOPE` (0x00) then commits the stop opcode
+    /// as a NOP and goes on with the next instruction. Pressed while a program
+    /// runs, it clears the opcode in the middle of the current instruction, as
+    /// on the board.
     pub fn trigger_key_continue(&mut self) {
-        if self.state == State::Stopped {
-            self.state = State::Running
+        if !self.continue_sync[2] {
+            self.continue_sync[0] = true;
         }
     }
 
@@ -302,79 +362,77 @@ impl RawMachine {
         Signals::from(self)
     }
 
-    /// Is the current instruction done executing?
+    /// Has the current instruction finished?
     ///
-    /// This will return `true`, iff the [`Word`] that was executed during the last
-    /// clock cycle, completed the opcode [`Instruction`].
-    pub const fn is_instruction_done(&self) -> bool {
-        self.microprogram_ram.get_word().contains(Word::MAC3)
+    /// This is `true` where the board's instruction step stops (`NEXTCMD`): the
+    /// fetch word of the next instruction is current and its bus wait is over,
+    /// so the next clock commits the next opcode.
+    pub fn is_instruction_done(&self) -> bool {
+        self.word.contains(Word::MAC3)
+            && !self.is_bus_wait()
+            && !self.is_stop_decoded()
+            && !self.is_error()
     }
 
-    /// Reset the program execution.
+    /// Reset the program execution (the RESET key).
     ///
     /// This resets:
-    ///  - The program execution
-    ///  - The CPU registers
-    ///  - The instruction register
+    ///  - The CPU registers and flags
+    ///  - The microprogram word and the opcode register
     ///  - The output register
     ///  - The MICR
     ///  - The UCR
     ///  - Pending interrupts (both edge and level)
-    ///  - The machine state back to Running
     ///  - The supervision warnings
+    ///
+    /// As on the board, the reset is stretched by two clocks, and one empty
+    /// microinstruction runs before word 0.0. So the first instruction starts
+    /// three clocks after the reset.
     pub fn cpu_reset(&mut self) {
+        self.word = Word::empty();
         self.microprogram_ram.reset();
         self.register.reset();
-        self.instruction_register.reset();
-        self.pending_register_write = None;
-        self.pending_flag_write = None;
+        self.opcode_latch = OPCODE_CLEARED;
+        self.bus_second_clock = false;
+        self.write_strobe = false;
         self.pending_edge_interrupt = None;
+        self.interrupt_clear = false;
         self.pending_level_interrupt = None;
-        self.state = State::Running;
-        self.pending_wait_for_memory = None;
-        self.alu_output = AluOutput::default();
-        self.last_bus_read = 0;
+        self.continue_sync = [false; 3];
+        self.reset_stretch = [false; 2];
         self.supervision_warnings.clear();
+        self.supervision_halt = false;
         self.bus.cpu_reset();
+        self.settle();
     }
 
     /// Reset the machine.
     ///
     /// On top of the [`RawMachine::cpu_reset`], the following will be reset:
     ///  - The input register
-    ///  - The raw
     ///  - The interrupt timer configuration
-    ///  - Additional settings and outputs of the [`Board`][emulator-2a-lib::machine::Board]
+    ///  - The [`Board`][crate::machine::Board]
     pub fn master_reset(&mut self) {
         self.cpu_reset();
         self.bus.master_reset();
     }
 
-    /// Emulate a rising CLK edge.
+    /// Emulate one CPU clock: the rising edge, then the falling edge.
     pub fn trigger_clock_edge(&mut self) {
         // The interrupt timer is a counter in hardware: it counts every clock,
-        // including the ones swallowed by a memory wait state and the ones
-        // that arrive while the machine is halted. It must therefore be ticked
-        // before any of the early returns below.
+        // including the ones in which the CPU waits or is halted.
         self.bus.tick_timer();
-        if self.state != State::Running {
-            trace!("Ignoring clock. Machine halted.");
-            return;
-        } else if let Some(MemoryWait) = self.pending_wait_for_memory.take() {
-            trace!("Skipping clock. Waiting for memory.");
+        if self.supervision_halt {
+            trace!("Ignoring clock. Halted by the emulator's supervision.");
             return;
         }
-        trace!("");
-        trace!("----- Begin of clock cycle -----");
-        self.apply_pending_register_writes()
-            .update_instruction_from_bus()
-            .fetch_interrupts()
-            .update_word()
-            .read_from_memory()
-            .calculate_alu_output()
-            .write_to_memory();
-        trace!("----- End of clock cycle -------");
-        trace!("");
+        // The interrupt inputs, between the last falling and this rising edge.
+        if self.bus.take_edge_interrupt().is_some() {
+            self.latch_edge_interrupt();
+        }
+        self.pending_level_interrupt = self.bus.get_level_interrupt();
+        self.rising_edge();
+        self.falling_edge();
     }
 
     /// Check the stackpointer the way the hardware does: it must not point
@@ -427,42 +485,221 @@ impl RawMachine {
         }
     }
 
-    /// Writes values to the register that were created during the
-    /// last cycle. This writes to the selected register if necessary
-    /// and saves the flags, if requested.
-    ///
-    /// XXX: What should happen when the selected register is the flag register?
-    fn apply_pending_register_writes(&mut self) -> MachineAfterRegWrite {
-        if let Some(FlagWrite) = self.pending_flag_write.take() {
-            let carry_flag = self.alu_output.carry_out();
-            let zero_flag = self.alu_output.zero_out();
-            let negative_flag = self.alu_output.negative_out();
-            trace!(
-                "Updating flags: CF: {}, ZF: {}, NF: {}",
-                carry_flag as u8,
-                zero_flag as u8,
-                negative_flag as u8
-            );
-            self.register.set_carry_flag(carry_flag);
-            self.register.set_zero_flag(zero_flag);
-            self.register.set_negative_flag(negative_flag);
+    /// `EXRES`: the CPU is held in reset.
+    fn is_in_reset(&self) -> bool {
+        !self.reset_stretch[1]
+    }
+
+    /// `ERR`: the PC or the SP points into the I/O area.
+    fn is_error(&self) -> bool {
+        !self.is_stackpointer_valid() || !self.is_program_counter_valid()
+    }
+
+    /// The opcode register decodes `STOP` (0x01) or `STOPE` (0x00).
+    fn is_stop_decoded(&self) -> bool {
+        self.instruction_register.get_raw() >> 1 == 0
+    }
+
+    /// The CONTINUE key was pressed, and the opcode register is about to be
+    /// cleared.
+    fn is_continue_pending(&self) -> bool {
+        self.continue_sync[0] || self.continue_sync[1]
+    }
+
+    /// The first clock of a bus access, in which the CPU waits.
+    fn is_bus_wait(&self) -> bool {
+        self.word.contains(Word::BUSEN) && !self.bus_second_clock
+    }
+
+    /// Let the combinational logic settle: the opcode register output and the
+    /// ALU.
+    fn settle(&mut self) {
+        let word = self.word;
+        let opcode_clear = self.is_in_reset()
+            || (word.contains(Word::MAC1) && word.contains(Word::MAC2))
+            || self.continue_sync[1];
+        let opcode_enable = word.contains(Word::MAC0) && word.contains(Word::MAC2);
+        let opcode = if opcode_clear {
+            OPCODE_CLEARED
+        } else if opcode_enable {
+            self.memdi
+        } else {
+            self.opcode_latch
+        };
+        self.instruction_register.set_raw(opcode);
+        let signals = self.signals();
+        let input_a = if signals.maluia() {
+            self.memdi
+        } else {
+            *self.register.get(signals.selected_register_a())
+        };
+        let input_b = if signals.maluib() {
+            signals.alu_input_b_constant()
+        } else {
+            *self.register.get(signals.selected_register_b())
+        };
+        let input = AluInput::new(input_a, input_b, signals.carry_flag());
+        let output = AluOutput::from_input(&input, &signals.alu_select());
+        self.alu_output = output;
+    }
+
+    /// Settle, and collect what the next edge needs.
+    fn settled(&mut self) -> Settled {
+        self.settle();
+        let signals = self.signals();
+        let word = self.word;
+        let bus_wait = self.is_bus_wait();
+        let opcode = self.instruction_register.get_raw();
+        Settled {
+            busen: signals.busen(),
+            buswr: signals.buswr(),
+            write_enable: signals.mrgwe(),
+            flag_write: signals.mchflg(),
+            destination: signals.selected_register_for_writing(),
+            address: *self.register.get(signals.selected_register_a()),
+            next_address: signals.next_microprogram_address(),
+            opcode,
+            opcode_enable: word.contains(Word::MAC0) && word.contains(Word::MAC2),
+            opcode_clear: self.is_in_reset()
+                || (word.contains(Word::MAC1) && word.contains(Word::MAC2))
+                || self.continue_sync[1],
+            bus_wait,
+            generate: !(bus_wait || self.is_stop_decoded() || self.is_error()),
+            interrupt_test: signals.mac0() && signals.mac1() && signals.na0(),
         }
-        if let Some(register) = self.pending_register_write.take() {
-            let new_value = self.alu_output.output();
-            trace!("Updating register {:?} with {:?}", register, new_value);
-            self.register.set(register, new_value);
-            // Check stackpointer
+    }
+
+    /// The rising CLK edge.
+    fn rising_edge(&mut self) {
+        let now = self.settled();
+        let alu = self.alu_output.clone();
+        if self.is_in_reset() {
+            trace!("CPU in reset");
+            self.word = Word::empty();
+            self.microprogram_ram.reset();
+            self.register.reset();
+            self.opcode_latch = OPCODE_CLEARED;
+            self.pending_edge_interrupt = None;
+            self.bus_second_clock = false;
+            self.write_strobe = false;
+        } else {
+            if now.generate {
+                trace!("New MP_RAM address: {}", now.next_address);
+                self.microprogram_ram.set_address(now.next_address);
+                self.word = MicroprogramRam::CONTENT[now.next_address];
+                self.write_registers(&now, &alu);
+                if now.opcode_enable && !now.opcode_clear {
+                    self.commit_opcode(now.opcode);
+                }
+            }
+            // The opcode register's clock enable is not gated by GEN.
+            if now.opcode_clear {
+                self.opcode_latch = OPCODE_CLEARED;
+            } else if now.opcode_enable {
+                self.opcode_latch = now.opcode;
+            }
+            self.bus_second_clock = now.busen && !self.bus_second_clock;
+        }
+        if now.generate {
+            self.interrupt_clear = self.pending_edge_interrupt.is_some() && now.interrupt_test;
+        }
+        // The CONTINUE synchroniser: a two clock pulse on its second flip-flop.
+        let [first, second, _] = self.continue_sync;
+        self.continue_sync = [first, first, second];
+        if self.continue_sync[2] {
+            self.continue_sync[0] = false;
+        }
+        // The reset stretcher only advances outside a bus wait.
+        if !now.bus_wait {
+            self.reset_stretch = [true, self.reset_stretch[0]];
+        }
+        if self.is_in_reset() || self.interrupt_clear {
+            if self.pending_edge_interrupt.take().is_some() {
+                trace!("Clearing edge interrupt");
+            }
+        }
+        if self.settled().opcode_clear {
+            self.opcode_latch = OPCODE_CLEARED;
+        }
+        self.settle();
+    }
+
+    /// Write the ALU result of the word that was current before this edge.
+    fn write_registers(&mut self, now: &Settled, alu: &AluOutput) {
+        let flags =
+            alu.carry_out() as u8 | (alu.zero_out() as u8) << 1 | (alu.negative_out() as u8) << 2;
+        let flags_into_r4 = now.write_enable && now.destination == RegisterNumber::R4;
+        if now.write_enable {
+            let mut value = alu.output();
+            if flags_into_r4 && now.flag_write {
+                // `fd8flg`: when the flags are loaded from the ALU (FWE), they
+                // win over the value written. Only IE (bit 3) is taken from it.
+                value = (value & 0x08) | flags;
+            }
+            trace!("Updating register {:?} with {:?}", now.destination, value);
+            self.register.set(now.destination, value);
+        }
+        if now.flag_write && !flags_into_r4 {
+            trace!("Updating flags: {:03b}", flags);
+            let r4 = *self.register.get(RegisterNumber::R4);
+            self.register.set(RegisterNumber::R4, (r4 & 0x08) | flags);
+        }
+        if now.write_enable {
             if !self.is_stackpointer_valid() {
                 warn!("Stackpointer became invalid");
-                self.state = State::ErrorStopped;
             }
             if !self.is_program_counter_valid() {
                 warn!("Program counter became invalid");
-                self.state = State::ErrorStopped;
             }
-            self.check_emulator_limits(register);
+            self.check_emulator_limits(now.destination);
         }
-        MachineAfterRegWrite(self)
+    }
+
+    /// A fetch commits `opcode`.
+    fn commit_opcode(&mut self, opcode: u8) {
+        trace!("Next instruction: 0x{:02X}", opcode);
+        // RETI is 0x2C to 0x2F: the low two bits are not decoded.
+        if opcode & 0xFC == 0x2C {
+            // We need to clear some MISR flags once the program returns from interrupt
+            trace!("RETI detected. Removing MISR flags");
+            // TODO: I don't actually know when this needs setting. See #34
+            self.bus_mut().misr_mut().remove(
+                MISR::KEY_INTERRUPT_PENDING
+                    | MISR::KEY_INTERRUPT_REQUEST_ACTIVE
+                    | MISR::TIMER_INTERRUPT_PENDING
+                    | MISR::TIMER_INTERRUPT_REQUEST_ACTIVE
+                    | MISR::BUS_INTERRUPT_PENDING
+                    | MISR::BUS_INTERRUPT_REQUEST_ACTIVE,
+            );
+        }
+    }
+
+    /// The falling CLK edge: bus reads are sampled and writes take effect.
+    fn falling_edge(&mut self) {
+        let now = self.settled();
+        let was_stopped = self.is_stop_decoded();
+        let data = self.alu_output.output();
+        if now.busen && !now.buswr {
+            self.memdi = self.bus.read(now.address);
+            trace!(
+                "Reading {:?} from bus address {:?}",
+                self.memdi,
+                now.address
+            );
+        }
+        let strobe = now.busen && now.buswr && now.bus_wait;
+        if self.write_strobe && !strobe {
+            trace!("Writing {} to bus address {}", data, now.address);
+            self.bus.write(now.address, data);
+        }
+        self.write_strobe = strobe;
+        self.settle();
+        if !was_stopped && self.is_stop_decoded() && !self.is_continue_pending() {
+            warn!(
+                "Read the opcode 0x{:02X}. Halting.",
+                self.instruction_register.get_raw()
+            );
+        }
     }
 
     /// Check the limits the hardware ignores, after `written` was written.
@@ -506,156 +743,7 @@ impl RawMachine {
             self.supervision_warnings.push(warning);
         }
         if self.strict_supervision {
-            self.state = State::ErrorStopped;
-        }
-    }
-}
-
-impl<'a> MachineAfterRegWrite<'a> {
-    pub fn update_instruction_from_bus(self) -> MachineAfterInstructionUpdate<'a> {
-        let machine = self.0;
-        if machine.signals().mac1() && machine.signals().mac2() {
-            // Reset the instruction register
-            trace!("Resetting instruction register");
-            machine.instruction_register.reset();
-        } else if machine.signals().mac0() && machine.signals().mac2() {
-            // Selecting next instruction
-            if machine.last_bus_read == 0x00 {
-                warn!("Read 0x00 instruction! Error halting");
-                machine.state = State::ErrorStopped;
-            } else if machine.last_bus_read == 0x01 {
-                warn!("Read 0x01 instruction. Halting.");
-                machine.state = State::Stopped;
-            } else if machine.last_bus_read == 0b0010_1100 {
-                // We need to clear some MISR flags once the program returns from interrupt
-                trace!("RETI detected. Removing MISR flags");
-                // TODO: I don't actually know when this needs setting. See #34
-                machine.bus_mut().misr_mut().remove(
-                    MISR::KEY_INTERRUPT_PENDING
-                        | MISR::KEY_INTERRUPT_REQUEST_ACTIVE
-                        | MISR::TIMER_INTERRUPT_PENDING
-                        | MISR::TIMER_INTERRUPT_REQUEST_ACTIVE
-                        | MISR::BUS_INTERRUPT_PENDING
-                        | MISR::BUS_INTERRUPT_REQUEST_ACTIVE,
-                );
-            }
-            machine.instruction_register.set_raw(machine.last_bus_read);
-            trace!("Next instruction: {:?}", machine.instruction_register);
-        }
-        MachineAfterInstructionUpdate(machine)
-    }
-}
-
-impl<'a> MachineAfterInstructionUpdate<'a> {
-    /// TODO: Interrupts need verification!
-    pub fn fetch_interrupts(self) -> MachineAfterInterruptFetching<'a> {
-        let machine = self.0;
-        trace!("Fetching interrupts");
-        machine.pending_edge_interrupt = machine
-            .pending_edge_interrupt
-            .take()
-            .or_else(|| machine.bus.take_edge_interrupt());
-        // A level interrupt follows the level of its source, so it is sampled
-        // fresh every cycle rather than latched. Latching it would leave the
-        // interrupt asserted forever once the source went high a single time.
-        machine.pending_level_interrupt = machine.bus.get_level_interrupt();
-        MachineAfterInterruptFetching(machine)
-    }
-}
-
-impl<'a> MachineAfterInterruptFetching<'a> {
-    pub fn update_word(self) -> MachineAfterWordUpdate<'a> {
-        let machine = self.0;
-        let next_mp_ram_addr = machine.signals().next_microprogram_address();
-        trace!("New word: {:?}", machine.microprogram_ram.get_word());
-        // Clearing edge interrupt if used
-        if machine.signals().interrupt_logic_1() {
-            trace!("Clearing edge interrupt");
-            machine.pending_edge_interrupt = None;
-        }
-        // Do not update MP_RAM address before interrupt clear check
-        trace!("New MP_RAM address: {}", next_mp_ram_addr);
-        machine.microprogram_ram.set_address(next_mp_ram_addr);
-        MachineAfterWordUpdate(machine)
-    }
-}
-
-impl<'a> MachineAfterWordUpdate<'a> {
-    pub fn read_from_memory(self) -> MachineAfterMemoryRead<'a> {
-        let machine = self.0;
-        // Get A-output of register block
-        let selected_reg_a = machine.signals().selected_register_a();
-        let register_out_a = machine.register.get(selected_reg_a);
-        if machine.signals().busen() {
-            machine.last_bus_read = machine.bus.read(*register_out_a);
-            trace!(
-                "Reading {:?} from bus address {:?}",
-                machine.last_bus_read,
-                *register_out_a
-            );
-            if *register_out_a <= 0xEF {
-                trace!("Generating artificial wait signal");
-                machine.pending_wait_for_memory = Some(MemoryWait);
-            }
-        } else {
-            machine.last_bus_read = 0;
-        }
-        MachineAfterMemoryRead(machine)
-    }
-}
-
-impl<'a> MachineAfterMemoryRead<'a> {
-    pub fn calculate_alu_output(self) -> MachineAfterAluCalculations<'a> {
-        let machine = self.0;
-        // Calculate inputs to the alu
-        let alu_input_a = if machine.signals().maluia() {
-            machine.last_bus_read
-        } else {
-            let selected_reg_a = machine.signals().selected_register_a();
-            *machine.register.get(selected_reg_a)
-        };
-        let alu_input_b = if machine.signals().maluib() {
-            machine.signals().alu_input_b_constant()
-        } else {
-            let selected_reg_b = machine.signals().selected_register_b();
-            *machine.register.get(selected_reg_b)
-        };
-        // Actually calculate the alu output
-        let alu_input = AluInput::new(alu_input_a, alu_input_b, machine.signals().carry_flag());
-        trace!("ALU Input : {:?}", alu_input);
-        trace!("ALU Fn    : {:?}", machine.signals().alu_select());
-        machine.alu_output = AluOutput::from_input(&alu_input, &machine.signals().alu_select());
-        trace!("ALU Output: {:?}", machine.alu_output);
-        // Update registers if necessary
-        if machine.signals().mrgwe() {
-            let selected_register = machine.signals().selected_register_for_writing();
-            machine.pending_register_write = Some(selected_register);
-        }
-        if machine.signals().mchflg() {
-            machine.pending_flag_write = Some(FlagWrite);
-        }
-        MachineAfterAluCalculations(machine)
-    }
-}
-
-impl<'a> MachineAfterAluCalculations<'a> {
-    pub fn write_to_memory(self) {
-        let machine = self.0;
-        if machine.signals().buswr() {
-            let selected_reg_a = machine.signals().selected_register_a();
-            let register_out_a = machine.register.get(selected_reg_a);
-            trace!(
-                "Writing {} to bus address {}",
-                machine.alu_output.output(),
-                register_out_a
-            );
-            machine
-                .bus
-                .write(*register_out_a, machine.alu_output.output());
-            if *register_out_a <= 0xEF {
-                trace!("Generating artificial wait signal");
-                machine.pending_wait_for_memory = Some(MemoryWait);
-            }
+            self.supervision_halt = true;
         }
     }
 }
@@ -665,142 +753,78 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    impl RawMachine {
-        prop_compose! {
-            pub fn arbitrary()(
-                microprogram_ram in any::<MicroprogramRam>(),
-                register in any::<Register>(),
-                instruction_register in any::<InstructionRegister>(),
-                bus in Bus::arbitrary(),
-                pending_register_write in any::<Option<RegisterNumber>>(),
-                pending_flag_write in any::<Option<FlagWrite>>(),
-                pending_edge_interrupt in any::<Option<Interrupt>>(),
-                pending_level_interrupt in any::<Option<Interrupt>>(),
-                state in any::<State>(),
-                pending_wait_for_memory in any::<Option<MemoryWait>>(),
-                alu_output in any::<AluOutput>(),
-                stacksize in any::<Stacksize>(),
-                programsize in any::<Programsize>(),
-                strict_supervision in any::<bool>(),
-                last_bus_read in any::<u8>(),
-            ) -> Self {
-                RawMachine {
-                    microprogram_ram,
-                    register,
-                    instruction_register,
-                    bus,
-                    pending_register_write,
-                    pending_flag_write,
-                    pending_edge_interrupt,
-                    pending_level_interrupt,
-                    state,
-                    pending_wait_for_memory,
-                    alu_output,
-                    stacksize,
-                    programsize,
-                    strict_supervision,
-                    supervision_warnings: Vec::new(),
-                    last_bus_read
-                }
-            }
+    /// A machine in some arbitrary state, reached by running random bytes.
+    fn scrambled(bytes: &[u8], clocks: usize, registers: [u8; 8]) -> RawMachine {
+        let mut machine = RawMachine::new();
+        for (address, byte) in bytes.iter().enumerate() {
+            machine.bus_mut().memory_mut()[address] = *byte;
         }
+        for _ in 0..clocks {
+            machine.trigger_clock_edge();
+        }
+        for (number, value) in registers.iter().enumerate() {
+            machine.registers_mut().set(
+                <RegisterNumber as enum_primitive::FromPrimitive>::from_usize(number).unwrap(),
+                *value,
+            );
+        }
+        machine.trigger_key_continue();
+        machine
     }
 
     proptest! {
         #[test]
-        fn pending_register_write_is_cleared_during_reset(mut machine in RawMachine::arbitrary()) {
-            let pristine = machine.clone();
+        fn cpu_reset_restores_the_power_up_state(
+            bytes in proptest::collection::vec(any::<u8>(), 0..64),
+            clocks in 0..200_usize,
+            registers in any::<[u8; 8]>(),
+        ) {
+            let mut machine = scrambled(&bytes, clocks, registers);
             machine.cpu_reset();
-            assert_eq!(
-                machine.pending_register_write,
-                RawMachine::new().pending_register_write
-            );
-            // Let's make sure it works for the master reset aswell
-            machine = pristine;
+            let fresh = RawMachine::new();
+            assert_eq!(machine.word, fresh.word);
+            assert_eq!(machine.register, fresh.register);
+            assert_eq!(machine.word(), fresh.word());
+            assert_eq!(machine.opcode_latch, fresh.opcode_latch);
+            assert_eq!(machine.pending_edge_interrupt, None);
+            assert_eq!(machine.pending_level_interrupt, None);
+            assert_eq!(machine.interrupt_clear, false);
+            assert_eq!(machine.continue_sync, [false; 3]);
+            assert_eq!(machine.reset_stretch, [false; 2]);
+            assert_eq!(machine.bus_second_clock, false);
+            assert_eq!(machine.write_strobe, false);
+            assert_eq!(machine.state(), State::Running);
+        }
+
+        #[test]
+        fn stacksize_is_never_reset(
+            bytes in proptest::collection::vec(any::<u8>(), 0..64),
+            clocks in 0..200_usize,
+            registers in any::<[u8; 8]>(),
+            stacksize in any::<Stacksize>(),
+        ) {
+            prop_assume!(stacksize != Stacksize::NotSet);
+            let mut machine = scrambled(&bytes, clocks, registers);
+            machine.set_stacksize(stacksize);
+            machine.cpu_reset();
+            assert_eq!(machine.stacksize, stacksize);
             machine.master_reset();
-            assert_eq!(
-                machine.pending_register_write,
-                RawMachine::new().pending_register_write
-            );
+            assert_eq!(machine.stacksize, stacksize);
         }
+    }
 
-        #[test]
-        fn pending_flag_write_is_cleared_during_reset(mut machine in RawMachine::arbitrary()) {
-            machine.cpu_reset();
-            assert_eq!(
-                machine.pending_flag_write,
-                RawMachine::new().pending_flag_write
-            );
+    #[test]
+    fn the_first_word_runs_three_clocks_after_a_reset() {
+        let mut machine = RawMachine::new();
+        machine.cpu_reset();
+        for _ in 0..2 {
+            assert!(machine.is_in_reset());
+            machine.trigger_clock_edge();
+            assert_eq!(machine.word, Word::empty());
         }
-
-        #[test]
-        fn pending_edge_interrupt_is_cleared_during_reset(mut machine in RawMachine::arbitrary()) {
-            machine.cpu_reset();
-            assert_eq!(
-                machine.pending_edge_interrupt,
-                RawMachine::new().pending_edge_interrupt
-            );
-        }
-
-        #[test]
-        fn pending_level_interrupt_is_cleared_during_reset(mut machine in RawMachine::arbitrary()) {
-            let pristine = machine.clone();
-            machine.cpu_reset();
-            assert_eq!(
-                machine.pending_level_interrupt,
-                RawMachine::new().pending_level_interrupt
-            );
-            machine = pristine;
-            machine.master_reset();
-            assert_eq!(
-                machine.pending_level_interrupt,
-                RawMachine::new().pending_level_interrupt
-            );
-        }
-
-        #[test]
-        fn pending_wait_for_memory_is_cleared_during_reset(mut machine in RawMachine::arbitrary()) {
-            machine.cpu_reset();
-            assert_eq!(
-                machine.pending_wait_for_memory,
-                RawMachine::new().pending_wait_for_memory
-            );
-        }
-
-        #[test]
-        fn state_is_reset_correctly(mut machine in RawMachine::arbitrary()) {
-            machine.cpu_reset();
-            assert_eq!(
-                machine.state,
-                RawMachine::new().state
-            );
-        }
-
-        #[test]
-        fn alu_output_is_reset_correctly(mut machine in RawMachine::arbitrary()) {
-            machine.cpu_reset();
-            assert_eq!(
-                machine.alu_output,
-                RawMachine::new().alu_output
-            );
-        }
-
-        #[test]
-        fn last_bus_read_is_reset_correctly(mut machine in RawMachine::arbitrary()) {
-            machine.cpu_reset();
-            assert_eq!(
-                machine.last_bus_read,
-                RawMachine::new().last_bus_read
-            );
-        }
-
-        #[test]
-        fn stacksize_is_never_reset(mut machine in RawMachine::arbitrary()) {
-            let pristine = machine.clone();
-            machine.cpu_reset();
-            assert_eq!(machine.stacksize, pristine.stacksize);
-            machine.master_reset();
-            assert_eq!(machine.stacksize, pristine.stacksize);
-        }
+        // The empty word runs once.
+        assert!(!machine.is_in_reset());
+        machine.trigger_clock_edge();
+        assert_eq!(machine.word, MicroprogramRam::CONTENT[0]);
     }
 }

@@ -33,8 +33,8 @@ use crate::parser;
 ///
 /// # Note
 ///
-/// Even though the register R4 (flag register) is only using bits 0 to 3, bits 4 to 7 are not
-/// guaranteed to be zero and will be kept by all flag operations.
+/// The flag register R4 only has bits 0 to 3 (`fd8flg` in the schematics ties bits 4 to 7 to
+/// ground). Writing it keeps the low four bits, so bits 4 to 7 always read 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(test, derive(Arbitrary))]
 pub struct Register {
@@ -315,6 +315,9 @@ impl Register {
     /// *r0 = 13;
     /// assert_eq!(*reg.get(RegisterNumber::R0), 13);
     /// ```
+    ///
+    /// **Note**: Writing R4 through this does not clear its bits 4 to 7, unlike
+    /// [`Register::set`].
     pub fn get_mut(&mut self, rn: RegisterNumber) -> &mut u8 {
         let index: usize = rn.into();
         &mut self.content[index]
@@ -338,6 +341,11 @@ impl Register {
     /// assert!(flags.contains(Flags::NEGATIVE_FLAG));
     /// ```
     pub fn set(&mut self, reg: RegisterNumber, value: u8) {
+        let value = if reg == RegisterNumber::R4 {
+            value & Flags::all().bits()
+        } else {
+            value
+        };
         let reg: usize = reg.into();
         self.content[reg] = value;
     }
@@ -408,9 +416,17 @@ mod tests {
     proptest! {
         #[test]
         fn write_to_register_should_persist(number: RegisterNumber, val in 0..255_u8) {
+            prop_assume!(number != RegisterNumber::R4);
             let mut register = Register::new();
             register.set(number, val);
             assert_eq!(*register.get(number), val);
+        }
+
+        #[test]
+        fn the_flag_register_has_four_bits(val: u8) {
+            let mut register = Register::new();
+            register.set(RegisterNumber::R4, val);
+            assert_eq!(*register.get(RegisterNumber::R4), val & 0x0F);
         }
 
         #[test]

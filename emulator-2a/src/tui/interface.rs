@@ -128,7 +128,7 @@ impl StatefulWidget for MainView {
 /// ```text
 /// ┌─┤ Minirechner 2a ├────────────────────┐━╸Info╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 /// │                                       │Program:         12-halt-on-int.asm
-/// │ Outputs:                              │Frequency:                  7.41MHz
+/// │ Outputs:                              │Frequency:                  3.69MHz
 /// │ 00000000 00000000                     │Measured Frequency:          0.00Hz
 /// │       FF       FE                     │State:                      Running
 /// │                                       │━╸Program╺━━━━━━━━━━━━━━━━━━━━━━━━━

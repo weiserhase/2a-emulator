@@ -278,7 +278,7 @@ impl<'a> From<&'a RawMachine> for Signals<'a> {
             zero_out: machine.alu_output.zero_out(),
             negative_out: machine.alu_output.negative_out(),
             instruction: machine.instruction_register.get(),
-            word: machine.microprogram_ram.get_word(),
+            word: &machine.word,
             interrupt_flipflop_1: machine.pending_edge_interrupt.as_ref(),
             level_interrupt: machine.pending_level_interrupt.as_ref(),
         }

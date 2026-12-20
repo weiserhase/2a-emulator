@@ -166,10 +166,12 @@ impl Bus {
     /// On top of the [`Bus::cpu_reset`], the following will be reset:
     ///  - The input register
     ///  - The interrupt timer config
+    ///  - The [`Board`] (the MR2DA2)
     pub fn master_reset(&mut self) {
         self.cpu_reset();
         self.input_reg = [0; 4];
         self.int_timer.reset();
+        self.board.master_reset();
     }
 
     /// Fill the ram with zeros.

@@ -201,7 +201,7 @@ mod tests {
                 JR LOOP
         "#;
         let config = RunnerConfigBuilder::default()
-            .with_max_cycles(17) // One iteration
+            .with_max_cycles(17) // Reset and the first write to FF
             .with_program(program)
             .build()
             .unwrap();
@@ -213,7 +213,7 @@ mod tests {
             .unwrap();
         expectations.verify(&res).expect("Verification failed");
         let config = RunnerConfigBuilder::default()
-            .with_max_cycles(34) // Two iterations
+            .with_max_cycles(34) // The second write to FF, 18 clocks later
             .with_program(program)
             .build()
             .unwrap();
@@ -247,8 +247,8 @@ mod tests {
                 JR ISR
             MAIN:
                 LDSP 0xEF       ; 5-9 cycles
-                BITS (0xF9), 1  ; 8-17 cycles
-                EI              ; 4 cycles (total: 21-35 cycles setup)
+                BITS (0xF9), 1  ; 10-19 cycles
+                EI              ; 4 cycles (total: 26-40 cycles setup, with the reset)
             LOOP:
                 INC R0          ; 3 cycles
                 JR LOOP         ; 4-5 cycles
@@ -265,7 +265,9 @@ mod tests {
         let res = config.run().expect("Parsing failed");
         let expectations = RunExpectationsBuilder::default()
             .expect_state(State::Stopped)
-            .expect_output_ff(110) // This is just a guess..
+            // 3 reset clocks, and BITS (0xF9) makes two I/O accesses with a
+            // wait state each, before the 8-clock loop starts counting.
+            .expect_output_ff(109)
             .build()
             .unwrap();
         expectations.verify(&res).expect("Verification failed");
