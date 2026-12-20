@@ -247,9 +247,11 @@
 mod args;
 mod error;
 mod helpers;
+#[cfg(feature = "minirechner")]
+mod minirechner;
+mod runner;
 #[cfg(feature = "interactive-tui")]
 mod scope;
-mod runner;
 
 #[cfg(feature = "interactive-tui")]
 mod tui;
@@ -283,6 +285,8 @@ fn main() {
         Some(SubCommand::Verify(args)) => run_verification(&args),
         #[cfg(feature = "interactive-tui")]
         Some(SubCommand::Interactive(args)) => run_interactive_session(&args, &temp_path),
+        #[cfg(feature = "minirechner")]
+        Some(SubCommand::Load(args)) => run_load(&args),
         #[cfg(feature = "interactive-tui")]
         None => run_interactive_session(&args::InteractiveArgs::default(), &temp_path),
         #[cfg(not(feature = "interactive-tui"))]
@@ -336,6 +340,8 @@ fn initialize_logger(args: &Args, path: &Path) -> Result<(), fern::InitError> {
             // If we're not in interactive mode, output to stdout aswell
             dispatch = dispatch.chain(std::io::stderr())
         }
+        #[cfg(feature = "minirechner")]
+        Some(SubCommand::Load(_)) => dispatch = dispatch.chain(std::io::stderr()),
         _ => {
             // Only output the logs in interactive mode if stderr is not a tty
             // This way redirecting the output should still work
@@ -354,6 +360,51 @@ fn run_runner(args: &RunArgs) -> Result<(), Error> {
 
 fn run_verification(args: &VerifyArgs) -> Result<(), Error> {
     helpers::load_and_verify_source_file(&args.program, args.strict)
+}
+
+#[cfg(feature = "minirechner")]
+fn run_load(args: &args::LoadArgs) -> Result<(), Error> {
+    use minirechner::{BoardInfo, DryRun, Microprogram, Minirechner, SerialTransport, Upload};
+
+    let program = match &args.program {
+        Some(path) => {
+            let bytecode =
+                emulator_2a_lib::compiler::Translator::compile(&helpers::read_asm_file(path)?);
+            helpers::check_warnings(&bytecode.warnings, args.strict)?;
+            Some(bytecode)
+        }
+        None => None,
+    };
+    let microprogram = match &args.microprogram {
+        Some(path) => Some(fs::read_to_string(path)?.parse::<Microprogram>()?),
+        None => None,
+    };
+    let upload = Upload {
+        program: program.as_ref(),
+        microprogram: microprogram.as_ref(),
+        run: args.run,
+    };
+    if args.dry_run {
+        let info = BoardInfo::assumed();
+        println!("Dry run, assuming {}", info);
+        upload.perform(&mut Minirechner::assume(DryRun::default(), info))?;
+        return Ok(());
+    }
+    let mut board = Minirechner::connect(SerialTransport::open(&args.port)?)?;
+    println!("Connected to {} on {}", board.info(), args.port);
+    upload.perform(&mut board)?;
+    if let Some(microprogram) = &microprogram {
+        println!("Wrote {} microprogram words", microprogram.words().len());
+    }
+    if let Some(program) = &program {
+        println!("Wrote {} program bytes", program.bytes().count());
+    }
+    if args.run {
+        println!("CPU started");
+    } else {
+        println!("CPU stopped and reset");
+    }
+    Ok(())
 }
 
 #[cfg(feature = "interactive-tui")]

@@ -53,7 +53,51 @@ pub enum SubCommand {
     /// Run an interactive session.
     #[cfg(feature = "interactive-tui")]
     Interactive(InteractiveArgs),
+    /// Load a program and/or a microprogram onto a real Minirechner 2a.
+    ///
+    /// Does what `init`, `ipg write` and `asm write`/`asm run` do in mcontrol,
+    /// over the board's USB serial port. Only volatile memory is written: a
+    /// power cycle restores the board.
+    #[cfg(feature = "minirechner")]
+    Load(LoadArgs),
 }
+
+#[cfg(feature = "minirechner")]
+#[derive(Debug, ClapArgs)]
+pub struct LoadArgs {
+    /// The program to assemble and write into the program RAM.
+    ///
+    /// The rest of the program RAM is cleared. *STACKSIZE and *PROGRAMSIZE
+    /// program the error controller, as in mcontrol.
+    #[arg(value_name = "PROGRAM", required_unless_present = "microprogram")]
+    pub program: Option<PathBuf>,
+    /// A microprogram to write into the microprogram RAM first.
+    ///
+    /// One word per line, optionally prefixed with its address (`16: 0b...`).
+    /// Only the given addresses are written. See the module documentation of
+    /// `minirechner::microprogram` for the format.
+    #[arg(long, value_name = "FILE")]
+    pub microprogram: Option<PathBuf>,
+    /// The serial port of the board.
+    #[arg(long, value_name = "PORT", default_value = DEFAULT_PORT)]
+    pub port: String,
+    /// Start the CPU after loading. Otherwise it stays stopped and reset.
+    #[arg(long)]
+    pub run: bool,
+    /// Print the frames that would be sent, without opening the port.
+    ///
+    /// Assumes a Minirechner 2a 1.3.7.0, since no board is asked.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Reject the program if the assembler has warnings.
+    #[arg(long)]
+    pub strict: bool,
+}
+
+#[cfg(all(feature = "minirechner", windows))]
+const DEFAULT_PORT: &str = "COM3";
+#[cfg(all(feature = "minirechner", not(windows)))]
+const DEFAULT_PORT: &str = "/dev/ttyUSB0";
 
 #[derive(Debug, ClapArgs)]
 pub struct RunArgs {

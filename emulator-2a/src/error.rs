@@ -34,6 +34,14 @@ pub enum Error {
     /// The program has warnings, and --strict turns them into errors.
     #[error("Rejected because of --strict:\n{}", .0.join("\n"))]
     StrictWarnings(Vec<String>),
+    /// Loading onto a real Minirechner failed.
+    #[cfg(feature = "minirechner")]
+    #[error("{_0}")]
+    Minirechner(#[from] crate::minirechner::LoadError),
+    /// The microprogram file is not valid.
+    #[cfg(feature = "minirechner")]
+    #[error("{_0}")]
+    Microprogram(#[from] crate::minirechner::MicroprogramError),
 }
 
 impl Error {
