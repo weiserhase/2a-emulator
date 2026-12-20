@@ -15,8 +15,10 @@
 //!
 //! Sequence, as in mcontrol's `INIT`, `MRIPG.MCC` and `MRASM.MCC`:
 //!
-//! 1. Bring the controller to its power-on baud rate and check that it is a
-//!    Minirechner firmware with a Minirechner 2a design loaded.
+//! 1. Bring the controller to its power-on baud rate, read what `INIT` reads
+//!    and check that it is a Minirechner firmware with a Minirechner 2a
+//!    design loaded. Read the instruction set version from the last word of
+//!    the microprogram, like `mc_mr2-064de.ini`.
 //! 2. Microprogram, if given (`ipg -nofill write`): stop and reset the CPU,
 //!    write the given words into the FPGA RAM.
 //! 3. Program, if given (`asm write`): program the error controller with
@@ -24,10 +26,14 @@
 //!    reset the CPU, clear the board RAM, write the program bytes.
 //! 4. Start the CPU, if requested (`asm run`).
 //!
-//! Compared against mcontrol 0.7.4.1 on a simulated board, the frames of
-//! steps 2 to 4 are byte for byte the same. Step 1 asks less: mcontrol also
-//! reads the extended board data and the DataFlash file system info, and
-//! switches the baud rate.
+//! Like mcontrol, the board status is read before every step of 3 and 4.
+//!
+//! Compared against mcontrol 0.7.4.1 on a simulated board, everything sent
+//! for `init` followed by `asm write` or `asm run` is byte for byte the same.
+//! Not covered, because the simulated board has neither: mcontrol switches to
+//! a faster baud rate if the board offers one, and reads the operating hours
+//! if the board has timers. We stay at the power-on baud rate so that nothing
+//! about the controller changes.
 use emulator_2a_lib::{
     compiler::ByteCode,
     parser::{Instruction, Line, Programsize, Stacksize},
@@ -63,6 +69,16 @@ const DESIGN_MR2A: u16 = 0x0202;
 const DESIGN_MR2TW: u16 = 0x0203;
 /// First 2a design with a programmable error controller.
 const DESIGN_ERRCTR_V2: u16 = 0x1370;
+
+/// Status messages `INIT` and `CHECK STATUS` ask for (octal 0172 in mcontrol).
+const STATUS_NORMAL: u16 = 0x7A;
+/// Basic and FPGA status, which mcontrol reads before every memory command.
+const STATUS_FPGA: u16 = 0x42;
+/// Index of the FPGA status among the status messages.
+const FPGA_STATUS: usize = 5;
+/// Instruction set (major version of the microprogram) mcontrol has an
+/// assembler for: `mrasm_074-064-0202-04.mcc`.
+const INSTRUCTION_SET: u8 = 0x04;
 
 /// Master control register: stop and reset the CPU, the controller has access.
 const MCRG_RESET: u16 = 0x0700;
@@ -182,6 +198,12 @@ pub struct BoardInfo {
     pub microprogram_ram: Option<Memory>,
     /// The board RAM holding the program.
     pub program_ram: Option<Memory>,
+    /// Lengths of the status messages. Message `i` is selected by bit `i + 1`
+    /// of the mask of [`cmd::BOARD_STATUS`].
+    pub status_lengths: Vec<u16>,
+    /// The last word of the microprogram, which holds the version of the
+    /// instruction set, i.e. `0x0400`.
+    pub microprogram_version: Option<u32>,
 }
 
 impl BoardInfo {
@@ -204,6 +226,16 @@ impl BoardInfo {
                 word_bytes: 1,
                 writable: true,
             }),
+            status_lengths: vec![7, 0, 0, 0, 0, 64, 0],
+            microprogram_version: Some(u32::from(INSTRUCTION_SET) << 8),
+        }
+    }
+    /// The instruction set of the loaded microprogram, the way
+    /// `mc_mr2-064de.ini` reads it: 3 if the microprogram does not say.
+    pub fn instruction_set(&self) -> u8 {
+        match self.microprogram_version {
+            Some(version) if version != 0 => (version >> 8) as u8,
+            _ => 0x03,
         }
     }
     /// Whether the error controller takes stack and program size.
@@ -275,6 +307,27 @@ impl<T: Transport> Minirechner<T> {
     #[cfg(test)]
     pub fn into_transport(self) -> T {
         self.controller.into_transport()
+    }
+    /// Read the board status like mcontrol does before every memory command
+    /// and fail if the FPGA lost its design.
+    pub fn check_status(&mut self) -> Result<(), LoadError> {
+        read_status(
+            &mut self.controller,
+            &self.info.status_lengths,
+            STATUS_FPGA,
+            0,
+        )
+        .map(|_| ())
+    }
+    /// Read the board status and clear its flags (`CHECK -SILENT STATUS`).
+    pub fn check_and_clear_status(&mut self) -> Result<(), LoadError> {
+        read_status(
+            &mut self.controller,
+            &self.info.status_lengths,
+            STATUS_NORMAL,
+            STATUS_NORMAL,
+        )
+        .map(|_| ())
     }
     /// Stop and reset the CPU and give the controller access to the memories.
     pub fn reset_cpu(&mut self) -> Result<(), LoadError> {
@@ -395,9 +448,9 @@ impl<T: Transport> Minirechner<T> {
         }
         Ok(())
     }
-    /// Clear the program RAM and write the `runs` of bytes, `(address,
-    /// bytes)`, like `ASM WRITE` (`MFILL BRAM 0`, then `MFWRITE BRAM`).
-    pub fn write_program(&mut self, runs: &[(usize, Vec<u8>)]) -> Result<(), LoadError> {
+    /// Fail if the `runs` of bytes, `(address, bytes)`, do not fit the
+    /// program RAM.
+    pub fn check_program_fits(&self, runs: &[(usize, Vec<u8>)]) -> Result<(), LoadError> {
         let memory = self.info.memory(MemoryKind::Program)?;
         let end = runs
             .iter()
@@ -412,12 +465,30 @@ impl<T: Transport> Minirechner<T> {
                 available: memory.words,
             });
         }
-        self.fill_memory(MemoryKind::Program, 0, memory.words, 0)?;
+        Ok(())
+    }
+    /// Fill the program RAM with 0 (`MFILL BRAM 0`).
+    pub fn clear_program_ram(&mut self) -> Result<(), LoadError> {
+        let memory = self.info.memory(MemoryKind::Program)?;
+        self.fill_memory(MemoryKind::Program, 0, memory.words, 0)
+    }
+    /// Write the `runs` of bytes, `(address, bytes)`, into the program RAM
+    /// (`MFWRITE BRAM`).
+    pub fn write_program_runs(&mut self, runs: &[(usize, Vec<u8>)]) -> Result<(), LoadError> {
+        self.check_program_fits(runs)?;
         for (start, bytes) in runs {
             let words: Vec<u32> = bytes.iter().map(|b| u32::from(*b)).collect();
             self.write_memory(MemoryKind::Program, *start, &words)?;
         }
         Ok(())
+    }
+    /// Clear the program RAM and write the `runs` of bytes, `(address,
+    /// bytes)`, like `ASM WRITE` without its status reads.
+    #[cfg(test)]
+    pub fn write_program(&mut self, runs: &[(usize, Vec<u8>)]) -> Result<(), LoadError> {
+        self.check_program_fits(runs)?;
+        self.clear_program_ram()?;
+        self.write_program_runs(runs)
     }
     /// Write the words of `microprogram`, leaving all other addresses alone.
     pub fn write_microprogram(&mut self, microprogram: &Microprogram) -> Result<(), LoadError> {
@@ -468,11 +539,16 @@ impl Upload<'_> {
     /// Sends exactly what `ipg -nofill write` followed by `asm write` (or
     /// `asm run`) sends in mcontrol.
     pub fn perform<T: Transport>(&self, board: &mut Minirechner<T>) -> Result<(), LoadError> {
+        let runs = self.program.map(program_runs);
+        if let Some(runs) = &runs {
+            board.check_program_fits(runs)?;
+        }
         if let Some(microprogram) = self.microprogram {
             board.reset_cpu()?;
             board.write_microprogram(microprogram)?;
         }
-        if let Some(program) = self.program {
+        if let (Some(program), Some(runs)) = (self.program, &runs) {
+            board.check_and_clear_status()?;
             if board.info().has_memsize_limits() {
                 board.set_memory_limits(program.stacksize, resolve_programsize(program))?;
             } else if program.stacksize != Stacksize::NotSet
@@ -484,10 +560,16 @@ impl Upload<'_> {
                     version(board.info().design_version)
                 );
             }
-        }
-        if let Some(program) = self.program {
+            // mcontrol reads the status before each of its memory commands.
+            board.check_status()?;
             board.reset_cpu()?;
-            board.write_program(&program_runs(program))?;
+            board.check_status()?;
+            board.clear_program_ram()?;
+            board.check_status()?;
+            board.write_program_runs(runs)?;
+            if self.run {
+                board.check_status()?;
+            }
         }
         if self.run {
             board.run_cpu()?;
@@ -576,7 +658,71 @@ fn is_relative_jump(instruction: &Instruction) -> bool {
     )
 }
 
-/// Ask the controller about firmware, buffer and FPGA design.
+/// Read the status messages selected by `wanted` and clear the flags in
+/// `clear` (`mcckstat` in mcontrol). Messages the board does not have are
+/// left out. Returns the status and where the FPGA status starts in it.
+fn read_status<T: Transport>(
+    controller: &mut Controller<T>,
+    lengths: &[u16],
+    wanted: u16,
+    clear: u16,
+) -> Result<(Vec<u8>, Option<usize>), LoadError> {
+    // The basic status is always read, the lengths (bit 0) never.
+    let mut mask = (wanted & 0xFFFA) | 0x02;
+    let mut total = 0usize;
+    let mut fpga_at = None;
+    for (index, &len) in lengths.iter().enumerate().take(15) {
+        let bit = 2u16 << index;
+        if len == 0 || len & 0x8000 != 0 {
+            mask &= !bit;
+        }
+        if mask & bit != 0 {
+            if index == FPGA_STATUS {
+                fpga_at = Some(total);
+            }
+            total += usize::from(len);
+        }
+    }
+    mask &= (2u16 << lengths.len().min(15)).wrapping_sub(1);
+    if total == 0 {
+        return Err(LoadError::Protocol("no board status available".into()));
+    }
+    let [mask_low, mask_high] = mask.to_le_bytes();
+    let [clear_low, clear_high] = clear.to_le_bytes();
+    let status = controller.request(
+        &Frame::short(&[
+            cmd::BOARD_STATUS,
+            mask_low,
+            mask_high,
+            clear_low,
+            clear_high,
+        ]),
+        total,
+        Checksum::Two,
+    )?;
+    if let Some(at) = fpga_at {
+        let flags = status.get(at + 2).copied().unwrap_or(0);
+        if flags & 0x01 == 0 {
+            return Err(LoadError::FpgaOff);
+        }
+        if flags & 0x02 == 0 {
+            return Err(LoadError::FpgaNotConfigured);
+        }
+    }
+    Ok((status, fpga_at))
+}
+
+/// Little-endian 16 bit values.
+fn words_le(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
+
+/// Ask the controller what mcontrol's `INIT` asks: firmware, buffer, chips,
+/// DataFlash and status, with the FPGA design in it. Then read the version of
+/// the instruction set like `mc_mr2-064de.ini`.
 fn read_board_info<T: Transport>(controller: &mut Controller<T>) -> Result<BoardInfo, LoadError> {
     // Board type (2), serial number (2), firmware (3), date (3).
     let version_data = controller.request(&Frame::short(&[cmd::VERSION]), 10, Checksum::One)?;
@@ -599,6 +745,8 @@ fn read_board_info<T: Transport>(controller: &mut Controller<T>) -> Result<Board
     let versions =
         controller.request(&Frame::short(&[cmd::BOARD_BASE, 0x01]), 12, Checksum::Two)?;
     let base_len = usize::from(versions[2]) | usize::from(versions[3]) << 8;
+    let extended_version = versions[4];
+    let extended_count = usize::from(versions[5]);
     let status_version = versions[6];
     let status_count = usize::from(versions[7]);
 
@@ -617,32 +765,90 @@ fn read_board_info<T: Transport>(controller: &mut Controller<T>) -> Result<Board
     )?;
     let buffer_len = usize::from(base[BUFFER_LEN_AT]) | usize::from(base[BUFFER_LEN_AT + 1]) << 8;
 
+    // Lengths of the extended board data: binary, ASCII, JTAG, firmware.
+    let has_extended = extended_version == 1 && extended_count >= 2;
+    let extended_lengths = if has_extended {
+        words_le(&controller.request(
+            &Frame::short(&[cmd::BOARD_EXTENDED, 0x01, 0x00]),
+            (extended_count - 1) * 2,
+            Checksum::Two,
+        )?)
+    } else {
+        vec![]
+    };
+
     // Lengths of the status messages. Message i is selected by bit i + 1.
-    const FPGA_STATUS: usize = 5;
     if status_version != 1 || status_count < FPGA_STATUS + 2 {
         return Err(LoadError::Protocol(format!(
             "unknown status message format (version {}, {} messages)",
             status_version, status_count
         )));
     }
-    let lengths = controller.request(
+    let status_lengths = words_le(&controller.request(
         &Frame::short(&[cmd::BOARD_STATUS, 0x01, 0x00, 0x00, 0x00]),
         (status_count - 1) * 2,
         Checksum::Two,
-    )?;
-    let fpga_len =
-        u16::from(lengths[2 * FPGA_STATUS]) | u16::from(lengths[2 * FPGA_STATUS + 1]) << 8;
-    if fpga_len == 0 || fpga_len & 0x8000 != 0 {
-        return Err(LoadError::Protocol("no FPGA status available".into()));
+    )?);
+
+    // The extended board data and the DataFlash file system constants are
+    // only read because mcontrol reads them, nothing here depends on them.
+    let extended_len: usize = extended_lengths
+        .iter()
+        .take(4)
+        .map(|l| usize::from(*l))
+        .sum();
+    if has_extended && extended_len > 0 {
+        // 0x1E: binary + ASCII + JTAG + firmware
+        controller.request(
+            &Frame::short(&[cmd::BOARD_EXTENDED, 0x1E, 0x00]),
+            extended_len,
+            Checksum::Two,
+        )?;
+        controller.request(
+            &Frame::short(&[cmd::FLASH_INFO, 0x01, 0x00]),
+            16,
+            Checksum::Two,
+        )?;
     }
-    let mask = 1u16 << (FPGA_STATUS + 1);
-    let [mask_low, mask_high] = mask.to_le_bytes();
-    let fpga = controller.request(
-        &Frame::short(&[cmd::BOARD_STATUS, mask_low, mask_high, 0x00, 0x00]),
-        usize::from(fpga_len),
-        Checksum::Two,
-    )?;
-    parse_fpga_status(firmware, buffer_len, &fpga)
+
+    let (status, fpga_at) = read_status(controller, &status_lengths, STATUS_NORMAL, 0)?;
+    let fpga_at = fpga_at.ok_or_else(|| LoadError::Protocol("no FPGA status available".into()))?;
+    let fpga_len = usize::from(status_lengths[FPGA_STATUS]);
+    let mut info = parse_fpga_status(firmware, buffer_len, &status[fpga_at..fpga_at + fpga_len])?;
+    info.status_lengths = status_lengths;
+
+    // The last word of the microprogram holds the instruction set version.
+    if let Some(ram) = info.microprogram_ram.filter(|ram| ram.words > 0) {
+        read_status(controller, &info.status_lengths, STATUS_FPGA, 0)?;
+        let address = ((ram.words - 1) as u32).to_le_bytes();
+        let word = controller.request(
+            &Frame::short(&[
+                cmd::DUMP_MEMORY,
+                0xB0 + MemoryKind::Microprogram.index(),
+                address[0],
+                address[1],
+                address[2],
+                0x01,
+                0x00,
+            ]),
+            ram.word_bytes,
+            Checksum::Two,
+        )?;
+        let version = word
+            .iter()
+            .rev()
+            .fold(0u32, |value, byte| value << 8 | u32::from(*byte));
+        info.microprogram_version = Some(version);
+        if info.instruction_set() != INSTRUCTION_SET {
+            log::warn!(
+                "The microprogram on the board implements instruction set {:02X}, \
+                 programs are assembled for {:02X}",
+                info.instruction_set(),
+                INSTRUCTION_SET
+            );
+        }
+    }
+    Ok(info)
 }
 
 /// Interpret the FPGA part of the board status (`mcckstat` in mcontrol).
@@ -711,6 +917,8 @@ fn parse_fpga_status(
         buffer_len,
         microprogram_ram: memory(MemoryKind::Microprogram.index().into(), counts & 0x0F > 0)?,
         program_ram: memory(MemoryKind::Program.index().into(), counts >> 4 > 0)?,
+        status_lengths: vec![],
+        microprogram_version: None,
     })
 }
 
@@ -761,12 +969,29 @@ impl Transport for DryRun {
         Ok(())
     }
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        // Only reply codes are read in a dry run.
-        buf.copy_from_slice(&[protocol::REPLY_OK, !protocol::REPLY_OK][..buf.len()]);
+        assumed_reply(buf);
         Ok(())
     }
     fn clear_input(&mut self) -> io::Result<()> {
         Ok(())
     }
     fn pause(&mut self, _: Duration) {}
+}
+
+/// What a healthy [`BoardInfo::assumed`] board answers when `buf` is read: a
+/// reply code "ok", or a status of zeros that says "FPGA on and configured",
+/// with its checksum.
+fn assumed_reply(buf: &mut [u8]) {
+    if buf.len() <= 2 {
+        buf.copy_from_slice(&[protocol::REPLY_OK, !protocol::REPLY_OK][..buf.len()]);
+        return;
+    }
+    let (data, checksum) = buf.split_at_mut(buf.len() - 2);
+    data.fill(0);
+    // The FPGA status follows the basic status.
+    let fpga_at = usize::from(BoardInfo::assumed().status_lengths[0]);
+    if let Some(flags) = data.get_mut(fpga_at + 2) {
+        *flags = 0x03;
+    }
+    checksum.copy_from_slice(&protocol::checksum2(data));
 }
