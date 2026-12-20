@@ -25,6 +25,12 @@ pub mod cmd {
     pub const BOARD_BASE: u8 = 0xA1;
     /// Report the board status.
     pub const BOARD_STATUS: u8 = 0xA7;
+    /// Report the extended board data, i.e. the names of the chips.
+    pub const BOARD_EXTENDED: u8 = 0xAB;
+    /// Report the constants of the DataFlash file system.
+    pub const FLASH_INFO: u8 = 0xC5;
+    /// Read an FPGA memory.
+    pub const DUMP_MEMORY: u8 = 0xCE;
     /// Write an FPGA memory, starting at the address register.
     pub const WRITE_MEMORY: u8 = 0xCB;
     /// Write the master control register.
@@ -35,15 +41,18 @@ pub mod cmd {
 
 /// The only commands this module ever sends.
 ///
-/// All of them target volatile state. Everything else the controller
-/// understands, i.e. writing the DataFlash, the EEPROM or the board
+/// The ones that write target volatile state, the others only read.
+/// Everything else the controller understands, i.e. writing the DataFlash, the EEPROM or the board
 /// parameters, configuring the FPGA, the bootloader, the baud rate or the
 /// power supply, can leave the board in a state a power cycle does not fix.
-pub const ALLOWED_COMMANDS: [u8; 7] = [
+pub const ALLOWED_COMMANDS: [u8; 10] = [
     cmd::HELLO,
     cmd::VERSION,
     cmd::BOARD_BASE,
     cmd::BOARD_STATUS,
+    cmd::BOARD_EXTENDED,
+    cmd::FLASH_INFO,
+    cmd::DUMP_MEMORY,
     cmd::WRITE_MEMORY,
     cmd::WRITE_MCRG,
     cmd::SET_REGISTER,
