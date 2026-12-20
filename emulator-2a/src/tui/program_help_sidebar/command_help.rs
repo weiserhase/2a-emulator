@@ -6,6 +6,7 @@ use crate::helpers;
 
 const COMMAND_HELP_DEFAULT: &[(&str, &str)] = &[
     ("load PATH", "Load asm program"),
+    ("flash <PORT>", "Write to real board"),
     ("set …", "Change a settings"),
     ("unset …", "Unset a bool setting"),
     ("square …", "Square wave on a UIO"),
@@ -57,6 +58,7 @@ const COMMAND_HELP_SQUARE: &[(&str, &str)] = &[
     ("UIO3 = <N>", "0 stops the wave"),
 ];
 const COMMAND_HELP_LOAD: &[(&str, &str)] = &[("PATH", "Path to the program")];
+const COMMAND_HELP_FLASH: &[(&str, &str)] = &[("<PORT>", "Optional serial port")];
 const COMMAND_HELP_NEXT: &[(&str, &str)] = &[("<N>", "Optional number of cycles")];
 
 /// Help widget that shows input completions.
@@ -80,6 +82,8 @@ impl<'a> CommandHelpWidget<'a> {
         let input = input.to_lowercase();
         let line_count = if input.starts_with("load ") {
             COMMAND_HELP_LOAD.len()
+        } else if input.starts_with("flash ") {
+            COMMAND_HELP_FLASH.len()
         } else if input.starts_with("set ") {
             COMMAND_HELP_SET.len()
         } else if input.starts_with("unset ") {
@@ -120,6 +124,8 @@ impl<'a> Widget for CommandHelpWidget<'a> {
         let help_array = if input.starts_with("load ") {
             // TODO: Complete paths
             COMMAND_HELP_LOAD
+        } else if input.starts_with("flash ") {
+            COMMAND_HELP_FLASH
         } else if input.starts_with("set ") {
             COMMAND_HELP_SET
         } else if input.starts_with("unset ") {

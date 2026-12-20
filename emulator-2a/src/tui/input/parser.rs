@@ -71,6 +71,14 @@ fn cmd_load_prgm(input: &str) -> IResult<&str, Command> {
     })(input)
 }
 
+/// `flash` or `flash /dev/ttyUSB0`
+fn cmd_flash(input: &str) -> IResult<&str, Command> {
+    let flash = tag_no_case("flash");
+    map(preceded(flash, opt(preceded(ws, rest))), |port| {
+        Command::Flash(port.map(str::trim).filter(|port: &&str| !port.is_empty()))
+    })(input)
+}
+
 /// `set FC = 99`
 fn cmd_set_input_reg(input: &str) -> IResult<&str, Command> {
     let fc = value(InputRegister::Fc, tag_no_case("fc"));
@@ -286,6 +294,7 @@ fn cmd_next(input: &str) -> IResult<&str, Command> {
 pub fn parse_cmd(input: &str) -> IResult<&str, Command> {
     let cmd = alt((
         cmd_load_prgm,
+        cmd_flash,
         cmd_set_input_reg,
         cmd_set_irg,
         cmd_set_temp,
@@ -325,6 +334,20 @@ mod tests {
             Ok(("", LoadProgram("x/a b c/z")))
         );
         assert_eq!(parse("load\tx/a b c/z"), Ok(("", LoadProgram("x/a b c/z"))));
+    }
+
+    #[test]
+    fn cmd_flash_test() {
+        let parse = parse_cmd;
+        use Command::*;
+
+        assert_eq!(parse("flash"), Ok(("", Flash(None))));
+        assert_eq!(parse("flash  "), Ok(("", Flash(None))));
+        assert_eq!(parse("FLASH COM3"), Ok(("", Flash(Some("COM3")))));
+        assert_eq!(
+            parse("flash /dev/ttyUSB0 "),
+            Ok(("", Flash(Some("/dev/ttyUSB0"))))
+        );
     }
 
     #[test]

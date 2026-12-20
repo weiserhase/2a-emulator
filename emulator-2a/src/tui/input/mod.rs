@@ -68,6 +68,9 @@ impl WaveAmount {
 pub enum Command<'a> {
     /// Load a program from the path .0.
     LoadProgram(&'a str),
+    /// Write the loaded program onto a real Minirechner on the serial port
+    /// .0, or on the port the board is found on.
+    Flash(Option<&'a str>),
     /// Set the input register .0 to the value .1.
     SetInputReg(InputRegister, u8),
     /// Set the IRG to value .0.
@@ -263,6 +266,8 @@ impl InputState {
             }
         } else if s.starts_with('l') {
             self.curr_completions = Some((vec!["load ".chars().collect()], 0));
+        } else if s.starts_with('f') {
+            self.curr_completions = Some((vec!["flash".chars().collect()], 0));
         } else if s.starts_with('s') {
             self.curr_completions = Some((vec!["set ".chars().collect()], 0));
         } else if s.starts_with('F') && self.input_index > 1 && self.input_index <= 4 {

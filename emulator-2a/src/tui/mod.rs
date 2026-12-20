@@ -69,6 +69,8 @@ pub struct Tui {
     measured_freq: f32,
     /// State for the notification area.
     notification_state: NotificationState,
+    /// The program the machine runs, as it was assembled when it was loaded.
+    bytecode: Option<ByteCode>,
     /// Reject programs with assembler warnings (`--strict`).
     strict: bool,
     /// How many of the machine's supervision warnings were already shown.
@@ -80,16 +82,22 @@ impl Tui {
     pub fn new(args: &InteractiveArgs) -> Result<Self, Error> {
         let strict = args.init.strict;
         let mut notification_state = NotificationState::empty();
-        let (mut machine, program_display_state) = if let Some(path) = args.program.as_ref() {
-            let bytecode = compile_program(path, strict)?;
-            notification_state.current = assembler_warnings_notification(&bytecode);
-            (
-                MachineState::new_with_program(&args.init, path, bytecode.clone()),
-                ProgramDisplayState::from_bytecode(&bytecode),
-            )
-        } else {
-            (MachineState::new(&args.init), ProgramDisplayState::empty())
-        };
+        let (mut machine, program_display_state, bytecode) =
+            if let Some(path) = args.program.as_ref() {
+                let bytecode = compile_program(path, strict)?;
+                notification_state.current = assembler_warnings_notification(&bytecode);
+                (
+                    MachineState::new_with_program(&args.init, path, bytecode.clone()),
+                    ProgramDisplayState::from_bytecode(&bytecode),
+                    Some(bytecode),
+                )
+            } else {
+                (
+                    MachineState::new(&args.init),
+                    ProgramDisplayState::empty(),
+                    None,
+                )
+            };
         machine.set_clock_frequency(args.clock);
         let events = Events::new();
         let input_field = InputState::new();
@@ -103,6 +111,7 @@ impl Tui {
             program_display_state,
             measured_freq,
             notification_state,
+            bytecode,
             strict,
             shown_supervision_warnings: 0,
         })
@@ -275,6 +284,10 @@ impl Tui {
                         Err(e) => self.warn_about_failed_load(e),
                     }
                 }
+                Command::Flash(port) => {
+                    let port = port.map(str::to_owned);
+                    self.notification_state.current = Some(self.flash(port.as_deref()));
+                }
                 Command::SetInputReg(InputRegister::Fc, val) => self.machine.set_input_fc(val),
                 Command::SetInputReg(InputRegister::Fd, val) => self.machine.set_input_fd(val),
                 Command::SetInputReg(InputRegister::Fe, val) => self.machine.set_input_fe(val),
@@ -352,8 +365,45 @@ impl Tui {
         // Update the program display state
         self.program_display_state = ProgramDisplayState::from_bytecode(&bytecode);
         // Load the program into the machine
-        self.machine.load_program(path, bytecode);
+        self.machine.load_program(path, bytecode.clone());
+        self.bytecode = Some(bytecode);
         Ok(())
+    }
+    /// Write the loaded program onto a real Minirechner and start it there.
+    ///
+    /// Sends the program as it was assembled when it was loaded, so the board
+    /// runs what the emulator runs even if the file changed since. Blocks
+    /// until the board is done. Returns what to tell the user.
+    #[cfg(feature = "minirechner")]
+    fn flash(&self, port: Option<&str>) -> String {
+        use crate::minirechner::{open_board, Upload};
+
+        let program = match &self.bytecode {
+            Some(program) => program,
+            None => return "Nothing to flash:\n\nLoad a program first.".to_string(),
+        };
+        let upload = Upload {
+            program: Some(program),
+            microprogram: None,
+            run: true,
+        };
+        let flashed = open_board(port).and_then(|(mut board, port)| {
+            upload.perform(&mut board)?;
+            Ok(format!(
+                "Flashed {} program bytes onto the board:\n\n{}\non {}\n\nThe CPU was started.",
+                program.bytes().count(),
+                board.info(),
+                port
+            ))
+        });
+        flashed.unwrap_or_else(|error| {
+            warn!("Failed to flash program: {}", error);
+            format!("Failed to flash the program:\n\n{}", error)
+        })
+    }
+    #[cfg(not(feature = "minirechner"))]
+    fn flash(&self, _port: Option<&str>) -> String {
+        "This emulator was built without support for the real Minirechner.".to_string()
     }
     /// Show the supervision warnings the machine raised since the last call.
     ///

@@ -248,6 +248,7 @@ impl MachineState {
     pub fn set_clock_frequency(&mut self, clock_frequency: f64) {
         if clock_frequency > 0.0 {
             self.clock_frequency = clock_frequency;
+            self.machine.raw_mut().set_clock_frequency(clock_frequency);
             if let Some(embedded) = &mut self.scope {
                 embedded.cycles_per_sample = clock_frequency / SAMPLE_RATE;
             }

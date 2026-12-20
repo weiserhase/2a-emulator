@@ -95,6 +95,8 @@
 //! - `load` *`PATH`* will load the program given by `PATH`. The file is opened and
 //!   the syntax verified. It will then be compiled to byte code and loaded into the
 //!   main memory.
+//! - `flash` *`PORT`* will write the loaded program onto a real Minirechner 2a and
+//!   start it there. Without `PORT` the board is searched on the USB serial ports.
 //! - `set` *`VAL`* will update an internal variable. Boolean variables can be changed
 //!   with `set BOOL_VAR`. Non-boolean variables need a more explicit syntax of
 //!   `set NON_BOOL_VAR = VALUE`.
