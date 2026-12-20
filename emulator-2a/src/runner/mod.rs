@@ -25,6 +25,7 @@ pub fn execute_runner_with_args_and_print_results(args: &RunArgs) -> Result<(), 
         .with_resets(args.resets.clone())
         .with_interrupts(args.interrupts.clone())
         .with_uio_squares(args.uio_squares())
+        .with_clock_frequency(args.clock)
         .with_program(&program)
         .build()
         .expect("Failed to create RunnerConfig");

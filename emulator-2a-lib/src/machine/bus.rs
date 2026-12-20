@@ -333,6 +333,19 @@ impl Bus {
     pub fn output_ff(&self) -> u8 {
         self.output_reg[1]
     }
+    /// One period of the interrupt timer as the hardware counts it, in ticks
+    /// of its fixed 7.3728 MHz clock, or `None` while the timer is off.
+    ///
+    /// The hardware divides by the reload value plus one, `T1 * T2 * (T3 + 1)`.
+    pub fn timer_period_ticks(&self) -> Option<u64> {
+        let timer = &self.int_timer;
+        let period = (timer.div1 as u64) * (timer.div2 as u64) * (timer.div3 as u64 + 1);
+        if timer.enabled && timer.div1 > 0 && timer.div2 > 0 {
+            Some(period)
+        } else {
+            None
+        }
+    }
     /// Advance the interrupt timer by one clock cycle.
     ///
     /// This must be called on *every* clock edge!

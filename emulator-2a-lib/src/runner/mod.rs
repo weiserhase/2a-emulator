@@ -30,6 +30,11 @@ pub struct RunnerConfig<'a> {
     /// Square waves to drive onto the universal I/O pins UIO1, UIO2 and UIO3.
     #[builder(default, setter(into))]
     pub uio_squares: [Option<usize>; 3],
+    /// The CPU clock frequency, in Hertz. Defaults to
+    /// [`DEFAULT_CLOCK_FREQUENCY`](crate::machine::DEFAULT_CLOCK_FREQUENCY).
+    /// See [`TestCase::clock`].
+    #[builder(default, setter(strip_option))]
+    pub clock_frequency: Option<f64>,
     /// Prevent the manual creation of this struct for the purpose of extension
     #[builder(setter(skip), default)]
     _phantom: PhantomData<u8>,
@@ -90,6 +95,9 @@ impl<'a> RunnerConfig<'a> {
             .program(Program::bytecode(bytecode))
             .machine_config(self.machine_config.clone())
             .max_cycles(self.max_cycles);
+        if let Some(clock) = self.clock_frequency {
+            case = case.clock(clock);
+        }
         // Interrupts before resets before waves, the order this has always had.
         for cycle in &self.interrupts {
             case = case.key_interrupt_at(*cycle);

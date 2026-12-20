@@ -1047,3 +1047,101 @@ fn loading_a_program_keeps_the_inputs_and_master_reset_resets_the_board() {
     assert_eq!(machine.bus().read(0xFC), 0x00);
     assert_eq!(*machine.bus().board().digital_output1(), 0x00);
 }
+
+/// The timer set to 1000 ticks of its 7.3728 MHz clock (T1 = 1, T2 = 1000,
+/// T3 = 0), which is 500 clocks at the default CPU clock, followed by `body`.
+fn timer_program(body: &str) -> String {
+    format!("#! mrasm\n    MOV (0xFC), 0\n    MOV (0xFD), 0\n    MOV (0xFD), 0x9C\n{body}")
+}
+
+fn timer_warnings(machine: &Machine) -> usize {
+    machine
+        .supervision_warnings()
+        .iter()
+        .filter(|w| matches!(w, SupervisionWarning::TimerRestartedBeforeInterrupt { .. }))
+        .count()
+}
+
+#[test]
+fn rewriting_the_timer_faster_than_its_period_is_reported() {
+    // Like 5a.2a: the main loop rewrites the timer on every pass.
+    let program = timer_program("LOOP:\n    MOV (0xFC), 0\n    JR LOOP\n");
+    let mut machine = Machine::new(MachineConfig::default());
+    machine.load(compile!(&program));
+    for _ in 0..2_000 {
+        machine.raw_mut().trigger_clock_edge();
+    }
+    assert_eq!(
+        timer_warnings(&machine),
+        1,
+        "{:?}",
+        machine.supervision_warnings()
+    );
+    assert_eq!(
+        machine.state(),
+        State::Running,
+        "only a warning without strict mode"
+    );
+    match machine.supervision_warnings()[0] {
+        SupervisionWarning::TimerRestartedBeforeInterrupt { interval, period } => {
+            assert_eq!(period, 500);
+            assert!(interval < 30, "the loop is short: {interval}");
+        }
+        ref other => panic!("unexpected warning {other:?}"),
+    }
+}
+
+#[test]
+fn rewriting_the_timer_faster_than_its_period_halts_in_strict_mode() {
+    let program = timer_program("LOOP:\n    MOV (0xFC), 0\n    JR LOOP\n");
+    let mut machine = Machine::new(strict());
+    machine.load(compile!(&program));
+    for _ in 0..2_000 {
+        machine.raw_mut().trigger_clock_edge();
+    }
+    assert_eq!(timer_warnings(&machine), 1);
+    assert_eq!(machine.state(), State::ErrorStopped);
+}
+
+#[test]
+fn setting_the_timer_up_once_is_not_reported() {
+    let program = timer_program("LOOP:\n    INC R0\n    JR LOOP\n");
+    let mut machine = Machine::new(strict());
+    machine.load(compile!(&program));
+    for _ in 0..5_000 {
+        machine.raw_mut().trigger_clock_edge();
+    }
+    assert_eq!(timer_warnings(&machine), 0);
+    assert_eq!(machine.state(), State::Running);
+}
+
+#[test]
+fn rewriting_the_timer_slower_than_its_period_is_not_reported() {
+    // About 100 * 9 clocks between two writes, more than the 500 of a period.
+    let program = timer_program(
+        "LOOP:\n    MOV R0, 100\nDELAY:\n    DEC R0\n    JZC DELAY\n    MOV (0xFC), 0\n    JR LOOP\n",
+    );
+    let mut machine = Machine::new(strict());
+    machine.load(compile!(&program));
+    for _ in 0..20_000 {
+        machine.raw_mut().trigger_clock_edge();
+    }
+    assert_eq!(timer_warnings(&machine), 0);
+    assert_eq!(machine.state(), State::Running);
+}
+
+#[test]
+fn the_timer_check_follows_the_clock_frequency() {
+    // At a 64 times slower CPU clock, the same short loop is far slower than
+    // the timer, whose clock is fixed.
+    let program = timer_program("LOOP:\n    MOV (0xFC), 0\n    JR LOOP\n");
+    let mut machine = Machine::new(strict());
+    machine.load(compile!(&program));
+    machine
+        .raw_mut()
+        .set_clock_frequency(DEFAULT_CLOCK_FREQUENCY / 64.0);
+    for _ in 0..2_000 {
+        machine.raw_mut().trigger_clock_edge();
+    }
+    assert_eq!(timer_warnings(&machine), 0);
+}

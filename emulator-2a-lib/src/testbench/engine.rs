@@ -62,6 +62,7 @@ pub(crate) fn execute(case: &ResolvedCase) -> Result<RunOutcome, Arc<ProgramErro
     // wipe every configured input, because `load` master-resets the machine.
     let mut machine = Machine::new_with_program(case.machine_config.clone(), bytecode);
     machine.set_step_mode(case.step_mode);
+    machine.raw_mut().set_clock_frequency(case.clock_frequency);
 
     let started = Instant::now();
     let mut cycles = 0;

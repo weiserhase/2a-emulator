@@ -93,6 +93,7 @@ pub(crate) struct ResolvedCase {
     pub program: Program,
     pub machine_config: MachineConfig,
     pub step_mode: StepMode,
+    pub clock_frequency: f64,
     pub stimuli: Vec<ScheduledStimulus>,
     pub drives: Vec<Drive>,
     pub stop: StopCondition,
@@ -156,7 +157,9 @@ impl TestCase {
     }
 
     /// The clock frequency, in Hertz, used to convert
-    /// [`square_wave_hz`](TestCase::square_wave_hz) into cycles.
+    /// [`square_wave_hz`](TestCase::square_wave_hz) into cycles, and to relate
+    /// the CPU clock to the interrupt timer's own clock (see
+    /// [`RawMachine::set_clock_frequency`](crate::machine::RawMachine::set_clock_frequency)).
     ///
     /// Defaults to [`DEFAULT_CLOCK_FREQUENCY`]. It changes nothing about what
     /// the machine does — the emulator is driven by cycles, not by time.
@@ -871,6 +874,7 @@ impl TestCase {
                 .step_mode
                 .or_else(|| defaults.and_then(|d| d.step_mode))
                 .unwrap_or(StepMode::Real),
+            clock_frequency: self.clock_frequency.unwrap_or(DEFAULT_CLOCK_FREQUENCY),
             stimuli: self.stimuli.clone(),
             drives: self.drives.clone(),
             stop,

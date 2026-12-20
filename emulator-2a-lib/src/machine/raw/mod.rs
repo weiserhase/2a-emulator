@@ -91,6 +91,19 @@ pub enum SupervisionWarning {
         /// The program occupies the addresses below this one.
         programsize: u8,
     },
+    /// The program writes the interrupt timer (`0xFC`/`0xFD`) faster than the
+    /// timer runs out.
+    ///
+    /// On the board every write to `0xFC` or `0xFD` restarts the timer, so the
+    /// timer interrupt never fires (see `timer` in the schematics). The
+    /// emulator's timer is not restarted by writes yet, so it still fires.
+    TimerRestartedBeforeInterrupt {
+        /// Clocks between the last two writes to the timer.
+        interval: u64,
+        /// Clocks one timer period takes on the board, at the configured
+        /// clock frequency.
+        period: u64,
+    },
 }
 
 impl fmt::Display for SupervisionWarning {
@@ -115,12 +128,36 @@ impl fmt::Display for SupervisionWarning {
                 sp,
                 programsize.saturating_sub(1)
             ),
+            SupervisionWarning::TimerRestartedBeforeInterrupt { interval, period } => write!(
+                f,
+                "The program writes the timer (0xFC/0xFD) every {} clocks, but one timer period \
+                 takes {} clocks. On the real Minirechner every write restarts the timer, so its \
+                 interrupt never fires. The emulator's timer still fires.",
+                interval, period
+            ),
         }
     }
 }
 
 /// The opcode register is cleared to this value (`lfd8c`), which decodes as a NOP.
 const OPCODE_CLEARED: u8 = 0x02;
+
+/// The clock of the interrupt timer on the board, in Hertz. It is fixed,
+/// whatever the CPU clock is set to (`minirechner`: `TIMER.TCK` is `BRCLK`).
+const TIMER_CLOCK_FREQUENCY: f64 = 7_372_800.0;
+
+/// Watches the writes to the interrupt timer, for
+/// [`SupervisionWarning::TimerRestartedBeforeInterrupt`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct TimerWatch {
+    /// Clocks since the last write to the timer, while it is on.
+    since_write: u64,
+    /// Clocks the timer has been on without running out on the board,
+    /// because writes kept restarting it.
+    starved: u64,
+    /// Writes in a row that came before the timer ran out.
+    early_writes: u32,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawMachine {
@@ -174,6 +211,11 @@ pub struct RawMachine {
     supervision_warnings: Vec<SupervisionWarning>,
     /// Halted by a [`SupervisionWarning`] in strict mode.
     supervision_halt: bool,
+    /// The CPU clock frequency, in Hertz. Only used to relate the CPU clock to
+    /// the timer's own clock.
+    clock_frequency: f64,
+    /// Watches the writes to the interrupt timer.
+    timer_watch: TimerWatch,
 }
 
 /// The values of the combinational logic before an edge.
@@ -219,6 +261,28 @@ impl RawMachine {
             strict_supervision: false,
             supervision_warnings: Vec::new(),
             supervision_halt: false,
+            clock_frequency: crate::machine::DEFAULT_CLOCK_FREQUENCY,
+            timer_watch: TimerWatch {
+                since_write: 0,
+                starved: 0,
+                early_writes: 0,
+            },
+        }
+    }
+
+    /// The CPU clock frequency, in Hertz.
+    pub const fn clock_frequency(&self) -> f64 {
+        self.clock_frequency
+    }
+
+    /// Set the CPU clock frequency, in Hertz.
+    ///
+    /// The emulation is driven by clocks, not by time. This only relates the
+    /// CPU clock to the interrupt timer's fixed 7.3728 MHz clock, for
+    /// [`SupervisionWarning::TimerRestartedBeforeInterrupt`].
+    pub fn set_clock_frequency(&mut self, clock_frequency: f64) {
+        if clock_frequency > 0.0 {
+            self.clock_frequency = clock_frequency;
         }
     }
 
@@ -402,6 +466,8 @@ impl RawMachine {
         self.reset_stretch = [false; 2];
         self.supervision_warnings.clear();
         self.supervision_halt = false;
+        // A CPU reset restarts the timer on the board.
+        self.timer_watch = TimerWatch::default();
         self.bus.cpu_reset();
         self.settle();
     }
@@ -422,6 +488,11 @@ impl RawMachine {
         // The interrupt timer is a counter in hardware: it counts every clock,
         // including the ones in which the CPU waits or is halted.
         self.bus.tick_timer();
+        if self.bus.timer_period_ticks().is_some() {
+            self.timer_watch.since_write += 1;
+        } else {
+            self.timer_watch = TimerWatch::default();
+        }
         if self.supervision_halt {
             trace!("Ignoring clock. Halted by the emulator's supervision.");
             return;
@@ -691,6 +762,9 @@ impl RawMachine {
         if self.write_strobe && !strobe {
             trace!("Writing {} to bus address {}", data, now.address);
             self.bus.write(now.address, data);
+            if now.address == 0xFC || now.address == 0xFD {
+                self.check_timer_write();
+            }
         }
         self.write_strobe = strobe;
         self.settle();
@@ -699,6 +773,39 @@ impl RawMachine {
                 "Read the opcode 0x{:02X}. Halting.",
                 self.instruction_register.get_raw()
             );
+        }
+    }
+
+    /// A write to the timer restarts it on the board. Report when the writes
+    /// keep the timer from ever running out.
+    ///
+    /// A program sets the timer up with a few writes in a row, so a single
+    /// early write is no problem. It is reported once the timer has been on
+    /// for a whole period, and still never ran out.
+    fn check_timer_write(&mut self) {
+        let since_write = mem::take(&mut self.timer_watch.since_write);
+        let period_ticks = match self.bus.timer_period_ticks() {
+            Some(period) => period as f64,
+            None => {
+                self.timer_watch = TimerWatch::default();
+                return;
+            }
+        };
+        let ticks_per_clock = TIMER_CLOCK_FREQUENCY / self.clock_frequency;
+        if since_write as f64 * ticks_per_clock >= period_ticks {
+            // The timer ran out before this write: no starvation.
+            self.timer_watch = TimerWatch::default();
+            return;
+        }
+        self.timer_watch.starved += since_write;
+        self.timer_watch.early_writes += 1;
+        if self.timer_watch.early_writes >= 2
+            && self.timer_watch.starved as f64 * ticks_per_clock >= period_ticks
+        {
+            self.report(SupervisionWarning::TimerRestartedBeforeInterrupt {
+                interval: since_write,
+                period: (period_ticks / ticks_per_clock).ceil() as u64,
+            });
         }
     }
 
