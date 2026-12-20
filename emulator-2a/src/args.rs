@@ -53,18 +53,18 @@ pub enum SubCommand {
     /// Run an interactive session.
     #[cfg(feature = "interactive-tui")]
     Interactive(InteractiveArgs),
-    /// Load a program and/or a microprogram onto a real Minirechner 2a.
+    /// Flash a program and/or a microprogram onto a real Minirechner 2a.
     ///
     /// Does what `init`, `ipg write` and `asm write`/`asm run` do in mcontrol,
     /// over the board's USB serial port. Only volatile memory is written: a
     /// power cycle restores the board.
     #[cfg(feature = "minirechner")]
-    Load(LoadArgs),
+    Flash(FlashArgs),
 }
 
 #[cfg(feature = "minirechner")]
 #[derive(Debug, ClapArgs)]
-pub struct LoadArgs {
+pub struct FlashArgs {
     /// The program to assemble and write into the program RAM.
     ///
     /// The rest of the program RAM is cleared. *STACKSIZE and *PROGRAMSIZE
@@ -78,9 +78,12 @@ pub struct LoadArgs {
     /// `minirechner::microprogram` for the format.
     #[arg(long, value_name = "FILE")]
     pub microprogram: Option<PathBuf>,
-    /// The serial port of the board.
-    #[arg(long, value_name = "PORT", default_value = DEFAULT_PORT)]
-    pub port: String,
+    /// The serial port of the board, e.g. /dev/ttyUSB0 or COM3.
+    ///
+    /// Without it, every USB serial port is asked and the first one that
+    /// answers like a Minirechner is used.
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<String>,
     /// Start the CPU after loading. Otherwise it stays stopped and reset.
     #[arg(long)]
     pub run: bool,
@@ -93,11 +96,6 @@ pub struct LoadArgs {
     #[arg(long)]
     pub strict: bool,
 }
-
-#[cfg(all(feature = "minirechner", windows))]
-const DEFAULT_PORT: &str = "COM3";
-#[cfg(all(feature = "minirechner", not(windows)))]
-const DEFAULT_PORT: &str = "/dev/ttyUSB0";
 
 #[derive(Debug, ClapArgs)]
 pub struct RunArgs {

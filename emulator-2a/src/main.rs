@@ -286,7 +286,7 @@ fn main() {
         #[cfg(feature = "interactive-tui")]
         Some(SubCommand::Interactive(args)) => run_interactive_session(&args, &temp_path),
         #[cfg(feature = "minirechner")]
-        Some(SubCommand::Load(args)) => run_load(&args),
+        Some(SubCommand::Flash(args)) => run_flash(&args),
         #[cfg(feature = "interactive-tui")]
         None => run_interactive_session(&args::InteractiveArgs::default(), &temp_path),
         #[cfg(not(feature = "interactive-tui"))]
@@ -341,7 +341,7 @@ fn initialize_logger(args: &Args, path: &Path) -> Result<(), fern::InitError> {
             dispatch = dispatch.chain(std::io::stderr())
         }
         #[cfg(feature = "minirechner")]
-        Some(SubCommand::Load(_)) => dispatch = dispatch.chain(std::io::stderr()),
+        Some(SubCommand::Flash(_)) => dispatch = dispatch.chain(std::io::stderr()),
         _ => {
             // Only output the logs in interactive mode if stderr is not a tty
             // This way redirecting the output should still work
@@ -363,8 +363,8 @@ fn run_verification(args: &VerifyArgs) -> Result<(), Error> {
 }
 
 #[cfg(feature = "minirechner")]
-fn run_load(args: &args::LoadArgs) -> Result<(), Error> {
-    use minirechner::{BoardInfo, DryRun, Microprogram, Minirechner, SerialTransport, Upload};
+fn run_flash(args: &args::FlashArgs) -> Result<(), Error> {
+    use minirechner::{BoardInfo, DryRun, Microprogram, Minirechner, Upload};
 
     let program = match &args.program {
         Some(path) => {
@@ -390,8 +390,8 @@ fn run_load(args: &args::LoadArgs) -> Result<(), Error> {
         upload.perform(&mut Minirechner::assume(DryRun::default(), info))?;
         return Ok(());
     }
-    let mut board = Minirechner::connect(SerialTransport::open(&args.port)?)?;
-    println!("Connected to {} on {}", board.info(), args.port);
+    let (mut board, port) = minirechner::open_board(args.port.as_deref())?;
+    println!("Connected to {} on {}", board.info(), port);
     upload.perform(&mut board)?;
     if let Some(microprogram) = &microprogram {
         println!("Wrote {} microprogram words", microprogram.words().len());

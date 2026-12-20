@@ -57,7 +57,7 @@ optional = true
 default = ["interactive-tui", "minirechner"]
 # Enable the interactive tui
 interactive-tui = ["tui", "rustyline", "nom", "scopeguard", "unicode-width", "crossterm"]
-# Load programs onto a real Minirechner 2a (`load` subcommand)
+# Flash programs onto a real Minirechner 2a (`flash` subcommand and command)
 minirechner = ["serialport"]
 # The std::fmt::Display implementation defaults to Display::to_utf8_string
 # instead of Display::to_ascii_string
