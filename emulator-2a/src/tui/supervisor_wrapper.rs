@@ -1,6 +1,6 @@
 use emulator_2a_lib::{
     compiler::ByteCode,
-    machine::{Machine, State, StepMode},
+    machine::{mr2i::Mr2iProgram, AnyMachine, Architecture, Machine, RegisterNumber, StepMode},
 };
 use tui::{
     buffer::Buffer,
@@ -24,7 +24,7 @@ use crate::{
     },
     tui::{
         display::Display,
-        show_widgets::{MemoryWidget, RegisterBlockWidget},
+        show_widgets::{MemoryWidget, RegisterBlockWidget, RegisterLine},
         BoardInfoSidebarWidget,
     },
 };
@@ -70,8 +70,8 @@ pub struct MachineWidget;
 
 /// State necessary to draw the [`MachineWidget`] widget.
 pub struct MachineState {
-    /// The machine that is drawn.
-    pub machine: Machine,
+    /// The machine that is drawn, a Minirechner 2a or 2i.
+    pub machine: AnyMachine,
     /// The part currently displayed by the TUI.
     pub part: Part,
     /// Counting draw cycles.
@@ -138,7 +138,7 @@ impl EmbeddedScope {
     /// Record the probes for every sample due before the clock edge `until`.
     ///
     /// Called before each edge, with the levels that hold until it.
-    fn sample(&mut self, until: usize, machine: &emulator_2a_lib::machine::Machine) {
+    fn sample(&mut self, until: usize, machine: &AnyMachine) {
         if self.next_sample >= until as f64 {
             return;
         }
@@ -146,7 +146,7 @@ impl EmbeddedScope {
             .recording
             .probes()
             .iter()
-            .map(|probe| probe.read(machine))
+            .map(|probe| probe.read(machine.bus()))
             .collect();
         while self.next_sample < until as f64 {
             self.recording.push(values.iter().copied());
@@ -161,9 +161,16 @@ impl MachineState {
     /// The given [`InitialMachineConfiguration`] is used to configure the underlying
     /// [`Machine`]. Initially the additional displayed part is the [`Part::RegisterBlock`].
     pub fn new(conf: &InitialMachineConfiguration) -> Self {
+        MachineState::with_machine(
+            AnyMachine::new(Architecture::Mr2a, conf.clone().into()),
+            None,
+        )
+    }
+    /// Create a new MachineState around `machine`, which runs `program`.
+    fn with_machine(machine: AnyMachine, program: Option<PathBuf>) -> Self {
         MachineState {
             part: Part::RegisterBlock,
-            machine: Machine::new(conf.clone().into()),
+            machine,
             draw_counter: 0,
             auto_run_mode: false,
             uio_squares: [None; 3],
@@ -172,7 +179,7 @@ impl MachineState {
             scope: None,
             stepping: false,
             clock_frequency: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
-            program: None,
+            program,
         }
     }
     /// Create a new MachineState with a program.
@@ -185,19 +192,18 @@ impl MachineState {
         path: P,
         program: ByteCode,
     ) -> Self {
-        MachineState {
-            part: Part::RegisterBlock,
-            machine: Machine::new_with_program(conf.clone().into(), program),
-            draw_counter: 0,
-            auto_run_mode: false,
-            uio_squares: [None; 3],
-            uio_square_cycle: 0,
-            cycle: 0,
-            scope: None,
-            stepping: false,
-            clock_frequency: emulator_2a_lib::machine::DEFAULT_CLOCK_FREQUENCY,
-            program: Some(path.into()),
-        }
+        let machine = Machine::new_with_program(conf.clone().into(), program);
+        MachineState::with_machine(machine.into(), Some(path.into()))
+    }
+    /// Create a new MachineState running a Minirechner 2i microprogram.
+    pub fn new_with_microprogram<P: Into<PathBuf>>(
+        conf: &InitialMachineConfiguration,
+        path: P,
+        program: Mr2iProgram,
+    ) -> Self {
+        let mut machine = AnyMachine::new(Architecture::Mr2i, conf.clone().into());
+        machine.load_mr2i(program);
+        MachineState::with_machine(machine, Some(path.into()))
     }
     /// Select another part for display.
     ///
@@ -248,7 +254,7 @@ impl MachineState {
     pub fn set_clock_frequency(&mut self, clock_frequency: f64) {
         if clock_frequency > 0.0 {
             self.clock_frequency = clock_frequency;
-            self.machine.raw_mut().set_clock_frequency(clock_frequency);
+            self.machine.set_clock_frequency(clock_frequency);
             if let Some(embedded) = &mut self.scope {
                 embedded.cycles_per_sample = clock_frequency / SAMPLE_RATE;
             }
@@ -281,69 +287,40 @@ impl MachineState {
         }
     }
 
-    /// Press the CLK key: one clock edge, or in assembly step mode the rest
-    /// of the current instruction. Returns the number of clock edges.
+    /// Press the CLK key: one clock edge, or in instruction step mode the
+    /// rest of the current instruction (2a) or microinstruction (2i).
+    /// Returns the number of clock edges.
     ///
-    /// This deliberately shadows [`Machine::trigger_key_clock`], which is
+    /// This deliberately shadows [`AnyMachine::trigger_key_clock`], which is
     /// otherwise reachable through this type's [`Deref`] impl. Inherent
     /// methods take precedence over `Deref`, so every existing caller picks
     /// this up and no clock edge can bypass the wave generator or the
-    /// oscilloscope. That is also why an instruction is stepped through here,
-    /// edge by edge, the same way the library does it, rather than handed to
-    /// the library whole: every edge has to drive the square waves and count
-    /// towards the time the oscilloscope shows.
+    /// oscilloscope. That is also why the library steps through the
+    /// instruction with our own clock: every edge has to drive the square
+    /// waves and count towards the time the oscilloscope shows.
     pub fn trigger_key_clock(&mut self) -> usize {
-        let running = |machine: &Machine| machine.state() == State::Running;
-        let edges = match self.machine.step_mode() {
+        let MachineState {
+            machine,
+            uio_squares,
+            uio_square_cycle,
+            cycle,
+            scope,
+            ..
+        } = self;
+        let mut edge = |machine: &mut AnyMachine| {
+            clock_edge(machine, uio_squares, uio_square_cycle, cycle, scope)
+        };
+        let edges = match machine.step_mode() {
             StepMode::Real => {
-                self.clock_edge();
+                edge(machine);
                 1
             }
-            StepMode::Assembly => {
-                let mut edges = 0;
-                // Start the next instruction ...
-                while self.machine.is_instruction_done() && running(&self.machine) {
-                    self.clock_edge();
-                    edges += 1;
-                }
-                // ... and finish it.
-                while !self.machine.is_instruction_done() && running(&self.machine) {
-                    self.clock_edge();
-                    edges += 1;
-                }
-                edges
-            }
+            StepMode::Assembly => machine.step_instruction(edge),
         };
         if !self.auto_run_mode {
             self.stepping = true;
         }
         edges
-    }
-
-    /// Emulate a rising clock edge, driving any configured square waves first.
-    fn clock_edge(&mut self) {
-        for (index, half_period) in self.uio_squares.iter().enumerate() {
-            let half_period = match half_period {
-                Some(half_period) => *half_period,
-                None => continue,
-            };
-            // Start low, so the first edge a program sees is a rising one.
-            let level = (self.uio_square_cycle / half_period) % 2 == 1;
-            match index {
-                0 => self.machine.set_universal_input_output1(level),
-                1 => self.machine.set_universal_input_output2(level),
-                2 => self.machine.set_universal_input_output3(level),
-                _ => unreachable!("there are only three UIO pins"),
-            }
-        }
-        self.uio_square_cycle = self.uio_square_cycle.wrapping_add(1);
-        // Before the edge: the levels now hold until it.
-        let until = self.cycle.wrapping_add(1);
-        if let Some(embedded) = &mut self.scope {
-            embedded.sample(until, &self.machine);
-        }
-        self.machine.raw_mut().trigger_clock_edge();
-        self.cycle = until;
     }
 
     pub fn toggle_auto_run_mode(&mut self) {
@@ -361,13 +338,99 @@ impl MachineState {
         self.machine.set_step_mode(new_mode);
     }
 
+    /// Load an assembled program, switching the board to the 2a if needed.
     pub fn load_program(&mut self, path: PathBuf, bytecode: ByteCode) {
-        self.machine.load(bytecode);
+        self.machine.load_mr2a(bytecode);
         self.program = Some(path);
+    }
+
+    /// Load a microprogram, switching the board to the 2i if needed.
+    pub fn load_microprogram(&mut self, path: PathBuf, program: Mr2iProgram) {
+        self.machine.load_mr2i(program);
+        self.program = Some(path);
+    }
+
+    /// Where the program display should point: the PC on the 2a, the address
+    /// of the current word on the 2i.
+    pub fn program_position(&self) -> Option<u8> {
+        match &self.machine {
+            AnyMachine::Mr2a(machine) => Some(*machine.registers().get(RegisterNumber::R3)),
+            AnyMachine::Mr2i(machine) => machine.current_word().map(|(address, _)| address as u8),
+        }
     }
 
     pub fn program_path(&self) -> Option<&PathBuf> {
         self.program.as_ref()
+    }
+}
+
+/// Emulate a clock edge, driving any configured square waves first and
+/// sampling the oscilloscope.
+fn clock_edge(
+    machine: &mut AnyMachine,
+    uio_squares: &[Option<usize>; 3],
+    uio_square_cycle: &mut usize,
+    cycle: &mut usize,
+    scope: &mut Option<EmbeddedScope>,
+) {
+    for (index, half_period) in uio_squares.iter().enumerate() {
+        let half_period = match half_period {
+            Some(half_period) => *half_period,
+            None => continue,
+        };
+        // Start low, so the first edge a program sees is a rising one.
+        let level = (*uio_square_cycle / half_period) % 2 == 1;
+        match index {
+            0 => machine.set_universal_input_output1(level),
+            1 => machine.set_universal_input_output2(level),
+            2 => machine.set_universal_input_output3(level),
+            _ => unreachable!("there are only three UIO pins"),
+        }
+    }
+    *uio_square_cycle = uio_square_cycle.wrapping_add(1);
+    // Before the edge: the levels now hold until it.
+    let until = cycle.wrapping_add(1);
+    if let Some(embedded) = scope {
+        embedded.sample(until, machine);
+    }
+    machine.trigger_clock_edge();
+    *cycle = until;
+}
+
+/// The registers of `machine` as the register block shows them.
+fn register_lines(machine: &AnyMachine) -> Vec<RegisterLine> {
+    match machine {
+        AnyMachine::Mr2a(machine) => machine
+            .registers()
+            .content()
+            .iter()
+            .enumerate()
+            .map(|(index, content)| {
+                let name = match index {
+                    3 => "PC".to_owned(),
+                    4 => "FR".to_owned(),
+                    5 => "SP".to_owned(),
+                    i => format!("R{}", i),
+                };
+                // The user cannot influence these directly
+                RegisterLine::byte(name, *content, index > 3)
+            })
+            .collect(),
+        AnyMachine::Mr2i(machine) => {
+            let mut lines: Vec<_> = machine
+                .registers()
+                .iter()
+                .enumerate()
+                .map(|(index, content)| RegisterLine::byte(format!("R{}", index), *content, false))
+                .collect();
+            let flags = machine.flags();
+            lines.push(RegisterLine::text(format!(
+                "C{} Z{} N{}",
+                flags.carry as u8, flags.zero as u8, flags.negative as u8
+            )));
+            lines.push(RegisterLine::text(format!("IFQ {}", machine.ifq() as u8)));
+            lines
+        }
     }
 }
 
@@ -529,8 +592,7 @@ impl StatefulWidget for MachineWidget {
         };
         let registers_fit = state.part != Part::Memory || beside.width >= MEMORY_WIDGET_MIN_WIDTH;
         if registers_fit {
-            let registers = state.machine.registers();
-            RegisterBlockWidget(registers).render(show_area, buf);
+            RegisterBlockWidget(register_lines(&state.machine)).render(show_area, buf);
         }
         let part_area = if registers_fit { beside } else { show_area };
 
@@ -549,7 +611,7 @@ impl StatefulWidget for MachineWidget {
                         .recording
                         .probes()
                         .iter()
-                        .map(|probe| probe.read(machine))
+                        .map(|probe| probe.read(machine.bus()))
                         .collect();
                     embedded.scope.picture_now(&embedded.recording, &now)
                 } else {
@@ -584,7 +646,7 @@ fn render_byte(buf: &mut Buffer, x: u16, y: u16, byte: u8) {
 }
 
 impl Deref for MachineState {
-    type Target = Machine;
+    type Target = AnyMachine;
     fn deref(&self) -> &Self::Target {
         &self.machine
     }
@@ -640,7 +702,7 @@ mod tests {
         // As many samples per second as cycles: one sample per edge.
         machine.set_clock_frequency(SAMPLE_RATE);
         machine.show(Part::Scope);
-        let ao1 = |machine: &MachineState| Probe::AO1.read(&machine.machine) as f64;
+        let ao1 = |machine: &MachineState| Probe::AO1.read(machine.bus()) as f64;
         let mut expected = Vec::new();
         for _ in 0..64 {
             expected.push(ao1(&machine));

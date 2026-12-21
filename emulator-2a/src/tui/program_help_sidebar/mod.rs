@@ -1,5 +1,4 @@
 //! Everything needed for the right side of the TUI.
-use emulator_2a_lib::machine::RegisterNumber;
 use tui::{
     buffer::Buffer,
     layout::Rect,
@@ -52,7 +51,7 @@ pub const HEADER_HEIGHT: u16 = 1;
 /// Continue                     CTRL+L
 /// Quit                         CTRL+D
 /// ━╸Commands╺━━━━━━━━━━━━━━━━━━━━━━━━
-/// load PATH          Load asm program
+/// load PATH          Load .asm or .2i
 /// set …             Change a settings
 /// unset …        Unset a bool setting
 /// show …       Select part to display
@@ -104,7 +103,7 @@ impl StatefulWidget for ProgramHelpSidebar {
         area.height -= info_height;
         // The rest of the area can be used for the program display
         let program_display_area = area;
-        ProgramDisplayWidget(*state.machine().registers().get(RegisterNumber::R3)).render(
+        ProgramDisplayWidget(state.machine().program_position()).render(
             program_display_area,
             buf,
             &mut state.program_display_state,

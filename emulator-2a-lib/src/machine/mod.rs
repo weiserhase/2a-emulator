@@ -73,11 +73,13 @@ macro_rules! impl_arbitrary_for_bitflags {
 }
 
 mod alu;
+mod any;
 mod board;
 mod bus;
 mod input;
 mod instruction;
 mod microprogram_ram;
+pub mod mr2i;
 mod raw;
 mod register;
 #[cfg(test)]
@@ -89,6 +91,7 @@ use crate::{
     parser::{Programsize, Stacksize},
 };
 pub use alu::{AluInput, AluOutput, AluSelect};
+pub use any::{AnyMachine, Architecture};
 pub use board::{Board, InterruptSource, DAICR, DAISR, DASR};
 pub use bus::{Bus, MISR};
 pub use input::InputRegister;
@@ -485,8 +488,9 @@ pub struct MachineConfig {
 pub enum StepMode {
     /// Execute one word per rising clock edge. This is the default.
     Real,
-    /// Execute one assembly instruction for every rising clock edge.
-    /// The underlying machine is still executing every single word, but
+    /// Execute one instruction for every press of the CLK key: an assembly
+    /// instruction on the Minirechner 2a, a microinstruction on the 2i.
+    /// The underlying machine is still executing every single clock, but
     /// this gives more coarse-grained control to the user.
     Assembly,
 }

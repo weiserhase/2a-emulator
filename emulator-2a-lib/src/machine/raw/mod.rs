@@ -104,6 +104,15 @@ pub enum SupervisionWarning {
         /// clock frequency.
         period: u64,
     },
+    /// A Minirechner 2i word takes ALU input A from the bus (`MALUIA`)
+    /// without reading from it (`BUSEN` and not `BUSWR`).
+    ///
+    /// The 2i has no data register, so nothing drives the data the ALU sees.
+    /// What the real board reads there is unknown; the emulator reads 0.
+    AluReadsIdleBus {
+        /// The microprogram address of the word.
+        address: u8,
+    },
 }
 
 impl fmt::Display for SupervisionWarning {
@@ -134,6 +143,13 @@ impl fmt::Display for SupervisionWarning {
                  takes {} clocks. On the real Minirechner every write restarts the timer, so its \
                  interrupt never fires. The emulator's timer still fires.",
                 interval, period
+            ),
+            SupervisionWarning::AluReadsIdleBus { address } => write!(
+                f,
+                "Word {:05b} takes ALU input A from the bus (MALUIA) without a bus read \
+                 (BUSEN=1, BUSWR=0). What the real Minirechner reads there is unknown, \
+                 the emulator reads 0.",
+                address
             ),
         }
     }

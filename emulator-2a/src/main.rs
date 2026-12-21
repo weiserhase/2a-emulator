@@ -71,6 +71,44 @@
 //! To simply verify the syntax of an assembler file run
 //! `2a-emulator verify my_faulty_program.asm`.
 //!
+//! ### The Minirechner 2i
+//!
+//! The emulator also runs the Minirechner 2i, the same board with a different
+//! CPU: a microprogram of 32 words of 25 bits, written by hand. Microprograms
+//! are `.2i` files, in the format of the
+//! [2i-emulator](https://github.com/klemens/2i-emulator): one word per line,
+//! optionally prefixed with its five bit address, `#` starts a comment and
+//! every character but `0`, `1` and `:` is ignored inside a word.
+//!
+//! ```text
+//! # The answer to everything: (FE) = 42
+//! 00000: 00 00001 | 00 | 000 0101 01 | 01 1100 | 0
+//! 00001: 11 00010 | 00 | 000 0000 01 | 00 0100 | 0
+//! 00010: 00 00001 | 00 | 000 0000 01 | 00 0101 | 0
+//! 00011: 00 00100 | 00 | 000 0000 01 | 00 1000 | 0
+//! 00100: 00 00101 | 00 | 000 0000 01 | 00 1000 | 0
+//! 00101: 00 00110 | 00 | 001 1110 01 | 01 1100 | 0
+//! 00110: 00 00000 | 11 | 001 0000 00 | 00 1100 | 0
+//! ```
+//!
+//! The file extension selects the board's design. Start the interactive mode
+//! with a microprogram, or `load` one in a running session, and the board
+//! switches to the 2i, keeping its inputs, memory and MR2DA2 settings:
+//!
+//! ```console
+//! $ 2a-emulator interactive answer.2i
+//! $ 2a-emulator verify answer.2i
+//! ```
+//!
+//! On the 2i, everything about the board works as on the 2a: the input and
+//! output registers, the memory, the MR2DA2 and the oscilloscope. The register
+//! block shows `R0` to `R7`, the flags and the interrupt flip-flop `IFQ`, the
+//! program view the words with their mnemonics. CTRL+W steps one word at a
+//! time instead of one clock. The keys are named as in the 2i manual: CTRL+E
+//! is `continue` (`CONT`, which also sets `IFQ`), CTRL+L is `loop` (`CLOOP`).
+//! Each key press lasts for the next word. `run` and `flash` only support the
+//! 2a so far.
+//!
 //! ### `interactive` mode
 //!
 //! When starting the `2a-emulator` without any parameters or by using `2a-emulator
@@ -94,7 +132,8 @@
 //!
 //! - `load` *`PATH`* will load the program given by `PATH`. The file is opened and
 //!   the syntax verified. It will then be compiled to byte code and loaded into the
-//!   main memory.
+//!   main memory. A `.2i` file is a Minirechner 2i microprogram instead, which is
+//!   written into the microprogram RAM.
 //! - `flash` *`PORT`* will write the loaded program onto a real Minirechner 2a and
 //!   start it there. Without `PORT` the board is searched on the USB serial ports.
 //! - `set` *`VAL`* will update an internal variable. Boolean variables can be changed
@@ -357,6 +396,7 @@ fn initialize_logger(args: &Args, path: &Path) -> Result<(), fern::InitError> {
 }
 
 fn run_runner(args: &RunArgs) -> Result<(), Error> {
+    helpers::reject_mr2i_file(&args.program, "`run`")?;
     runner::execute_runner_with_args_and_print_results(args)
 }
 
@@ -370,6 +410,7 @@ fn run_flash(args: &args::FlashArgs) -> Result<(), Error> {
 
     let program = match &args.program {
         Some(path) => {
+            helpers::reject_mr2i_file(path, "Flashing")?;
             let bytecode =
                 emulator_2a_lib::compiler::Translator::compile(&helpers::read_asm_file(path)?);
             helpers::check_warnings(&bytecode.warnings, args.strict)?;

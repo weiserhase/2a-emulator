@@ -1,5 +1,5 @@
 //! Everythin related to drawing the [`ProgramDisplayWidget`].
-use emulator_2a_lib::{compiler::ByteCode, parser::Line};
+use emulator_2a_lib::{compiler::ByteCode, machine::mr2i::Mr2iProgram, parser::Line};
 use tui::{buffer::Buffer, layout::Rect, style::Style, widgets::StatefulWidget};
 
 use std::ops::Range;
@@ -10,7 +10,10 @@ use crate::helpers;
 const MAX_LINES_OF_CONTEXT: usize = 3;
 
 /// This Widget can render the current program.
-/// The first argument is the PC (program counter) value.
+/// The first argument is the PC (program counter) value on the 2a, the
+/// address of the current word on the 2i, and `None` when nothing is current.
+///
+/// On the 2i every line is one word: its address and its mnemonic.
 ///
 /// # Example
 ///
@@ -25,7 +28,7 @@ const MAX_LINES_OF_CONTEXT: usize = 3;
 /// >    ST (0xFF), R0
 ///      JR LOOP
 /// ```
-pub struct ProgramDisplayWidget(pub u8);
+pub struct ProgramDisplayWidget(pub Option<u8>);
 
 impl StatefulWidget for ProgramDisplayWidget {
     type State = ProgramDisplayState;
@@ -38,7 +41,10 @@ impl StatefulWidget for ProgramDisplayWidget {
             ..area
         };
         let area_height = area.height as usize;
-        let current_line_idx = state.index_for_address(self.0).unwrap_or_default();
+        let highlighted = self
+            .0
+            .map(|address| state.index_for_address(address).unwrap_or_default());
+        let current_line_idx = highlighted.unwrap_or_default();
         let lines_of_context = MAX_LINES_OF_CONTEXT.min(area_height / 2);
         let first_context_line_idx = current_line_idx.saturating_sub(lines_of_context);
         let last_context_line_idx = current_line_idx.saturating_add(lines_of_context);
@@ -69,7 +75,7 @@ impl StatefulWidget for ProgramDisplayWidget {
         {
             // Subtract the skipped lines for correct positioning
             let offset = idx.saturating_sub(state.current_top_line_idx) as u16;
-            if idx == current_line_idx {
+            if Some(idx) == highlighted {
                 // Draw the highlighter for the current line
                 buf.set_string(area.left(), area.top() + offset, ">", *helpers::YELLOW_BOLD);
             }
@@ -78,7 +84,7 @@ impl StatefulWidget for ProgramDisplayWidget {
                 area.top() + offset,
                 line,
                 area.width as usize,
-                if idx == current_line_idx {
+                if Some(idx) == highlighted {
                     *helpers::BOLD
                 } else {
                     Style::default()
@@ -118,6 +124,44 @@ impl ProgramDisplayState {
                 let to = byte_counter + bytes.len() as u8;
                 byte_counter = to;
                 (from..to, string)
+            })
+            .collect();
+        ProgramDisplayState {
+            lines,
+            current_top_line_idx: 0,
+        }
+    }
+    /// Create the state from a Minirechner 2i microprogram.
+    ///
+    /// Shows the words given in the file, and the filled-in looping words
+    /// they can jump to, so that the current word is always on display.
+    pub fn from_microprogram(program: &Mr2iProgram) -> Self {
+        let words = program.words();
+        let mut shown = [false; emulator_2a_lib::machine::mr2i::WORDS];
+        for (address, word) in program.defined_words() {
+            shown[address] = true;
+            let next = word.next_address() as usize;
+            if word.mac() == 0 {
+                shown[next] = true;
+            } else {
+                shown[next & !1] = true;
+                shown[next | 1] = true;
+            }
+        }
+        let lines = (0..words.len())
+            .filter(|address| shown[*address])
+            .map(|address| {
+                let mnemonic = words[address].to_mnemonic(Some(address));
+                let filled = if program.is_defined(address) {
+                    ""
+                } else {
+                    " (filled)"
+                };
+                let address = address as u8;
+                (
+                    address..address + 1,
+                    format!("{:05b}: {}{}", address, mnemonic, filled),
+                )
             })
             .collect();
         ProgramDisplayState {

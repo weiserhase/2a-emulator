@@ -5,6 +5,8 @@ use tui::{
     widgets::{StatefulWidget, Widget},
 };
 
+use emulator_2a_lib::machine::Architecture;
+
 use std::time::{Duration, Instant};
 
 use super::{SpacedStr, HEADER_HEIGHT};
@@ -15,9 +17,14 @@ const HIGHLIGHT_DURATION: Duration = Duration::from_millis(500);
 const BIND_CLK: (&str, &str) = ("Clock", "Enter");
 const BIND_TOGGLE_AUTORUN: (&str, &str) = ("Toggle autorun", "CTRL+A");
 const BIND_TOGGLE_ASM_STEP: (&str, &str) = ("Toggle asm step", "CTRL+W");
+const BIND_TOGGLE_WORD_STEP: (&str, &str) = ("Toggle word step", "CTRL+W");
 const BIND_RESET: (&str, &str) = ("Reset", "CTRL+R");
 const BIND_EDGE_INT: (&str, &str) = ("Edge interrupt", "CTRL+E");
 const BIND_CONTINUE: (&str, &str) = ("Continue", "CTRL+L");
+// The 2i manual's names: the interrupt key is `continue` (CONT, and IFQ),
+// the CONTINUE key is `loop` (CLOOP).
+const BIND_2I_CONT: (&str, &str) = ("Continue (CONT)", "CTRL+E");
+const BIND_2I_LOOP: (&str, &str) = ("Loop (CLOOP)", "CTRL+L");
 const BIND_QUIT: (&str, &str) = ("Quit", "CTRL+D");
 
 /// Help Widget containing key binding information.
@@ -57,7 +64,11 @@ impl KeybindingHelpWidget {
         spaced.render(area, buf)
     }
     fn render_toggle_asm_step(area: Rect, buf: &mut Buffer, state: &mut KeybindingHelpState) {
-        let mut spaced = SpacedStr::from(BIND_TOGGLE_ASM_STEP.0, BIND_TOGGLE_ASM_STEP.1);
+        let bind = match state.architecture {
+            Architecture::Mr2a => BIND_TOGGLE_ASM_STEP,
+            Architecture::Mr2i => BIND_TOGGLE_WORD_STEP,
+        };
+        let mut spaced = SpacedStr::from(bind.0, bind.1);
         if state.is_asm_step_on {
             spaced = spaced.left_style(&helpers::BOLD);
         }
@@ -71,7 +82,11 @@ impl KeybindingHelpWidget {
         spaced.render(area, buf)
     }
     fn render_edge_int(area: Rect, buf: &mut Buffer, state: &mut KeybindingHelpState) {
-        let mut spaced = SpacedStr::from(BIND_EDGE_INT.0, BIND_EDGE_INT.1);
+        let bind = match state.architecture {
+            Architecture::Mr2a => BIND_EDGE_INT,
+            Architecture::Mr2i => BIND_2I_CONT,
+        };
+        let mut spaced = SpacedStr::from(bind.0, bind.1);
         if is_within_highlight_dur(&mut state.last_edge_int_press) {
             spaced = spaced.left_style(&helpers::BOLD);
         } else if !state.is_edge_int_possible {
@@ -82,7 +97,11 @@ impl KeybindingHelpWidget {
         spaced.render(area, buf)
     }
     fn render_continue(area: Rect, buf: &mut Buffer, state: &mut KeybindingHelpState) {
-        let mut spaced = SpacedStr::from(BIND_CONTINUE.0, BIND_CONTINUE.1);
+        let bind = match state.architecture {
+            Architecture::Mr2a => BIND_CONTINUE,
+            Architecture::Mr2i => BIND_2I_LOOP,
+        };
+        let mut spaced = SpacedStr::from(bind.0, bind.1);
         if is_within_highlight_dur(&mut state.last_continue_press) {
             spaced = spaced.left_style(&helpers::BOLD);
         } else if !state.is_continue_possible {
@@ -145,6 +164,7 @@ pub struct KeybindingHelpState {
     is_asm_step_on: bool,
     is_edge_int_possible: bool,
     is_continue_possible: bool,
+    architecture: Architecture,
 }
 
 impl KeybindingHelpState {
@@ -159,6 +179,7 @@ impl KeybindingHelpState {
             is_asm_step_on: false,
             is_edge_int_possible: false,
             is_continue_possible: false,
+            architecture: Architecture::Mr2a,
         }
     }
     pub fn clk_pressed(&mut self) {
@@ -181,6 +202,10 @@ impl KeybindingHelpState {
     }
     pub fn set_autorun_on(&mut self, on: bool) {
         self.is_autorun_on = on;
+    }
+    /// Name the keys as the manual of `architecture` does.
+    pub fn set_architecture(&mut self, architecture: Architecture) {
+        self.architecture = architecture;
     }
     pub fn set_asm_step_on(&mut self, on: bool) {
         self.is_asm_step_on = on;

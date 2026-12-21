@@ -3,6 +3,7 @@
 use colored::Colorize;
 use emulator_2a_lib::{
     compiler::{AssemblerWarning, ByteCode, Translator},
+    machine::{mr2i::Mr2iProgram, Architecture},
     parser::{Asm, AsmParser},
 };
 
@@ -21,13 +22,22 @@ pub use constants::*;
 /// Loads and verifies the source file found at `path`.
 /// This fails with an [`Error`] if the source code is not worthy, or if it has
 /// warnings and `strict` is set. See [`AsmParser::parse`] and [`check_warnings`].
+///
+/// A `.2i` file is a Minirechner 2i microprogram, see [`read_mr2i_file`].
 pub fn load_and_verify_source_file<P>(path: P, strict: bool) -> Result<(), Error>
 where
     P: Into<PathBuf>,
 {
     let path: PathBuf = path.into();
-    let bytecode = Translator::compile(&read_asm_file(&path)?);
-    check_warnings(&bytecode.warnings, strict)?;
+    match Architecture::of_file(&path) {
+        Architecture::Mr2a => {
+            let bytecode = Translator::compile(&read_asm_file(&path)?);
+            check_warnings(&bytecode.warnings, strict)?;
+        }
+        Architecture::Mr2i => {
+            read_mr2i_file(&path)?;
+        }
+    }
     println!(
         "Source file {} is valid.",
         path.to_string_lossy().bright_green()
@@ -75,6 +85,29 @@ where
 {
     let content = read_to_string(path.into())?;
     AsmParser::parse(&content).map_err(Error::from)
+}
+
+/// Read the Minirechner 2i microprogram at `path`.
+pub fn read_mr2i_file<P>(path: P) -> Result<Mr2iProgram, Error>
+where
+    P: Into<PathBuf>,
+{
+    let content = read_to_string(path.into())?;
+    content.parse().map_err(Error::from)
+}
+
+/// Fail if `path` is a Minirechner 2i microprogram: `what` only works for
+/// the 2a.
+pub fn reject_mr2i_file<P: AsRef<std::path::Path>>(path: P, what: &str) -> Result<(), Error> {
+    if Architecture::of_file(&path) == Architecture::Mr2i {
+        return Err(Error::WrongArchitecture(format!(
+            "{} only works with Minirechner 2a programs so far, not with the 2i \
+             microprogram {}. The interactive mode runs both.",
+            what,
+            path.as_ref().display()
+        )));
+    }
+    Ok(())
 }
 
 /// Format a number using the suffixes `k`, `M`, `G` when useful.

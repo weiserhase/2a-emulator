@@ -151,7 +151,7 @@ impl StatefulWidget for MainView {
 /// │                                       │Continue                     CTRL+L
 /// │                                       │Quit                         CTRL+D
 /// │                                       │━╸Commands╺━━━━━━━━━━━━━━━━━━━━━━━━
-/// │                                       │load PATH          Load asm program
+/// │                                       │load PATH          Load .asm or .2i
 /// │                                   ... │set …             Change a settings
 /// │                                       │unset …        Unset a bool setting
 /// │───────────────────────────────────────│show …       Select part to display

@@ -1,5 +1,5 @@
 //! Everything related to drawing the [`ProgramInfoWidget`].
-use emulator_2a_lib::machine::State;
+use emulator_2a_lib::machine::{Architecture, State};
 use tui::{buffer::Buffer, layout::Rect, widgets::Widget};
 
 use std::{borrow::Cow, path::PathBuf};
@@ -7,7 +7,8 @@ use std::{borrow::Cow, path::PathBuf};
 use super::{SpacedStr, HEADER_HEIGHT};
 use crate::{helpers, tui::Tui};
 
-const WIDGET_HEIGHT: u16 = 4 + HEADER_HEIGHT;
+const WIDGET_HEIGHT: u16 = 5 + HEADER_HEIGHT;
+const INFO_BOARD: (&str, &str) = ("Board:", "");
 const INFO_PROGRAM: (&str, &str) = ("Program:", "");
 const INFO_FREQ: (&str, &str) = ("Frequency:", "");
 const INFO_FREQ_MEASURED: (&str, &str) = ("Measured Frequency:", "");
@@ -20,12 +21,14 @@ const INFO_STATE: (&str, &str) = ("State:", "");
 ///
 /// ```text
 /// ━╸Info╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Board:               Minirechner 2a
 /// Program:     11-simple-addition.asm
 /// Frequency:                  3.69MHz
 /// Measured Frequency:          0.00Hz
 /// State:                      Running
 /// ```
 pub struct ProgramInfoWidget<'a> {
+    architecture: Architecture,
     program: Option<&'a PathBuf>,
     freq: f32,
     freq_measured: f32,
@@ -40,6 +43,7 @@ impl<'a> ProgramInfoWidget<'a> {
         let freq_measured = tui.measured_freq;
         let state = tui.machine.state();
         ProgramInfoWidget {
+            architecture: tui.machine.architecture(),
             program,
             freq,
             freq_measured,
@@ -49,6 +53,10 @@ impl<'a> ProgramInfoWidget<'a> {
     /// Get the height necessary for drawing this widget.
     pub fn calculate_height() -> u16 {
         WIDGET_HEIGHT
+    }
+    fn render_board(&self, area: Rect, buf: &mut Buffer) {
+        let board = self.architecture.to_string();
+        SpacedStr::from(INFO_BOARD.0, &board).render(area, buf)
     }
     fn render_program(&self, area: Rect, buf: &mut Buffer) {
         let name = self
@@ -89,6 +97,9 @@ impl<'a> Widget for ProgramInfoWidget<'a> {
         // Render header
         let header = super::make_header("Info", area.width);
         buf.set_string(area.left(), area.top(), header, *helpers::DIMMED_BOLD);
+        area.y += 1;
+        area.height -= 1;
+        self.render_board(area, buf);
         area.y += 1;
         area.height -= 1;
         self.render_program(area, buf);

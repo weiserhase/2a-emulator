@@ -1,6 +1,6 @@
 //! What the oscilloscope can probe: the pins and ports of the MR2DA2 board
 //! and the output registers.
-use emulator_2a_lib::machine::{Machine, DASR};
+use emulator_2a_lib::machine::{Bus, DASR};
 
 use std::fmt;
 
@@ -129,9 +129,11 @@ impl Probe {
         }
     }
 
-    /// The probe's value in `machine` right now, in the unit of its [`Kind`].
-    pub fn read(&self, machine: &Machine) -> f32 {
-        let bus = machine.bus();
+    /// The probe's value on `bus` right now, in the unit of its [`Kind`].
+    ///
+    /// Everything probed is on the bus, so this is the same on both designs
+    /// of the board.
+    pub fn read(&self, bus: &Bus) -> f32 {
         let board = bus.board();
         let flag = |flag: DASR| board.dasr().contains(flag) as u8 as f32;
         let value = match self.signal {
@@ -179,7 +181,11 @@ impl fmt::Display for Probe {
 mod tests {
     use super::*;
 
-    use emulator_2a_lib::{compiler::Translator, machine::MachineConfig, parser::AsmParser};
+    use emulator_2a_lib::{
+        compiler::Translator,
+        machine::{Machine, MachineConfig},
+        parser::AsmParser,
+    };
 
     #[test]
     fn probes_are_found_by_name_in_any_case() {
@@ -216,7 +222,7 @@ mod tests {
         for _ in 0..100 {
             machine.trigger_key_clock();
         }
-        let read = |name: &str, machine: &Machine| Probe::parse(name).unwrap().read(machine);
+        let read = |name: &str, machine: &Machine| Probe::parse(name).unwrap().read(machine.bus());
         assert_eq!(read("AO1", &machine), 2.0);
         assert_eq!(read("DO1", &machine), 200.0);
         assert_eq!(read("AI1", &machine), 3.5);

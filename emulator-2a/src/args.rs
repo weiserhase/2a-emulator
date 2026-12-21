@@ -264,7 +264,8 @@ pub struct VerifyArgs {
 pub struct InteractiveArgs {
     /// The path to the program to load into memory.
     ///
-    /// The program will be verified before execution.
+    /// A `.2i` file runs on the Minirechner 2i, any other file is assembled
+    /// for the Minirechner 2a. The program will be verified before execution.
     #[arg(value_name = "PROGRAM")]
     pub program: Option<PathBuf>,
     /// The clock frequency of the emulated machine.

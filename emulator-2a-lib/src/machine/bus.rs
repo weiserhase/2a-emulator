@@ -392,6 +392,21 @@ impl Bus {
         None
     }
 
+    /// Did the interrupt timer run out since the last call?
+    ///
+    /// This is the timer output itself, not gated by the MICR. The
+    /// Minirechner 2i feeds it straight into `CONT`.
+    pub fn take_timer_output(&mut self) -> bool {
+        std::mem::take(&mut self.int_timer.fired)
+    }
+
+    /// The interrupt line of the bus (`INTL` in the MR2i `control` sheet):
+    /// the MR2DA2's interrupt, not gated by the MICR. The UART is not
+    /// emulated, so it never adds to it.
+    pub fn interrupt_line(&mut self) -> bool {
+        self.board.fetch_interrupt()
+    }
+
     /// Did anything on the bus trigger an edge interrupt?
     ///
     /// Checks the interrupt timer first, then the minibus (the MR2DA2

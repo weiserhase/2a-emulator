@@ -5,7 +5,7 @@ use super::{SpacedStr, HEADER_HEIGHT};
 use crate::helpers;
 
 const COMMAND_HELP_DEFAULT: &[(&str, &str)] = &[
-    ("load PATH", "Load asm program"),
+    ("load PATH", "Load .asm or .2i"),
     ("flash <PORT>", "Write to real board"),
     ("set …", "Change a settings"),
     ("unset …", "Unset a bool setting"),
@@ -67,7 +67,7 @@ const COMMAND_HELP_NEXT: &[(&str, &str)] = &[("<N>", "Optional number of cycles"
 ///
 /// ```text
 /// ━╸Commands╺━━━━━━━━━━━━━━━━━━━━━━━━
-/// load PATH         Load asm program
+/// load PATH         Load .asm or .2i
 /// set …            Change a settings
 /// unset …       Unset a bool setting
 /// show …      Select part to display

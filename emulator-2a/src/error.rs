@@ -2,7 +2,9 @@
 //!
 //! This module defines the error type used through-out the program.
 
-use emulator_2a_lib::{parser::ParserError, runner::VerificationError};
+use emulator_2a_lib::{
+    machine::mr2i::Mr2iParseError, parser::ParserError, runner::VerificationError,
+};
 use thiserror::Error;
 
 use std::io::Error as IOError;
@@ -13,6 +15,12 @@ pub enum Error {
     /// Thrown when the validation of the ASM source file failes.
     #[error("{_0}")]
     Validation(#[from] ParserError),
+    /// The Minirechner 2i microprogram (`.2i`) is not valid.
+    #[error("Invalid 2i microprogram: {_0}")]
+    Mr2iProgram(#[from] Mr2iParseError),
+    /// A command that only works for one design was given a program of the other.
+    #[error("{_0}")]
+    WrongArchitecture(String),
     /// Thrown when, due to IO failure, no ASM source file could be opened.
     #[error("The source file could not be opened!:\n{_0}")]
     OpeningSourceFile(#[from] IOError),

@@ -6,7 +6,7 @@ use crossterm::{
 };
 use emulator_2a_lib::{
     compiler::{ByteCode, Translator},
-    machine::{State, StepMode},
+    machine::{Architecture, State, StepMode},
 };
 use log::{trace, warn};
 use scopeguard::defer;
@@ -48,6 +48,15 @@ type AbortEmulation = bool;
 const FRAMES_PER_SECOND: u64 = 24;
 const DURATION_BETWEEN_FRAMES: Duration = Duration::from_micros(1_000_000 / FRAMES_PER_SECOND);
 
+/// A program as it was read when it was loaded.
+enum LoadedProgram {
+    /// An assembled program for the Minirechner 2a.
+    Mr2a(ByteCode),
+    /// A microprogram for the Minirechner 2i. It is not kept, as long as
+    /// nothing but the machine needs it.
+    Mr2i,
+}
+
 /// The Terminal User Interface (TUI)
 pub struct Tui {
     /// State for the [`MachineWidget`].
@@ -69,8 +78,8 @@ pub struct Tui {
     measured_freq: f32,
     /// State for the notification area.
     notification_state: NotificationState,
-    /// The program the machine runs, as it was assembled when it was loaded.
-    bytecode: Option<ByteCode>,
+    /// The program the machine runs, as it was read when it was loaded.
+    program: Option<LoadedProgram>,
     /// Reject programs with assembler warnings (`--strict`).
     strict: bool,
     /// How many of the machine's supervision warnings were already shown.
@@ -82,22 +91,31 @@ impl Tui {
     pub fn new(args: &InteractiveArgs) -> Result<Self, Error> {
         let strict = args.init.strict;
         let mut notification_state = NotificationState::empty();
-        let (mut machine, program_display_state, bytecode) =
-            if let Some(path) = args.program.as_ref() {
+        let (mut machine, program_display_state, program) = match args.program.as_ref() {
+            Some(path) if Architecture::of_file(path) == Architecture::Mr2i => {
+                let program = helpers::read_mr2i_file(path)?;
+                let display = ProgramDisplayState::from_microprogram(&program);
+                (
+                    MachineState::new_with_microprogram(&args.init, path, program),
+                    display,
+                    Some(LoadedProgram::Mr2i),
+                )
+            }
+            Some(path) => {
                 let bytecode = compile_program(path, strict)?;
                 notification_state.current = assembler_warnings_notification(&bytecode);
                 (
                     MachineState::new_with_program(&args.init, path, bytecode.clone()),
                     ProgramDisplayState::from_bytecode(&bytecode),
-                    Some(bytecode),
+                    Some(LoadedProgram::Mr2a(bytecode)),
                 )
-            } else {
-                (
-                    MachineState::new(&args.init),
-                    ProgramDisplayState::empty(),
-                    None,
-                )
-            };
+            }
+            None => (
+                MachineState::new(&args.init),
+                ProgramDisplayState::empty(),
+                None,
+            ),
+        };
         machine.set_clock_frequency(args.clock);
         let events = Events::new();
         let input_field = InputState::new();
@@ -111,7 +129,7 @@ impl Tui {
             program_display_state,
             measured_freq,
             notification_state,
-            bytecode,
+            program,
             strict,
             shown_supervision_warnings: 0,
         })
@@ -347,10 +365,16 @@ impl Tui {
     fn maintain(&mut self) {
         self.notify_about_supervision_warnings();
         // Update keybinding state to reflect machine state
-        let continue_possible = self.machine.state() == State::Stopped;
+        let architecture = self.machine.architecture();
+        self.keybinding_state.set_architecture(architecture);
+        // The 2i has neither STOP nor an interrupt controller: its keys
+        // always reach the CPU.
+        let continue_possible =
+            architecture == Architecture::Mr2i || self.machine.state() == State::Stopped;
         self.keybinding_state
             .set_continue_possible(continue_possible);
-        let edge_int_possible = self.machine.bus().is_key_edge_int_enabled();
+        let edge_int_possible =
+            architecture == Architecture::Mr2i || self.machine.bus().is_key_edge_int_enabled();
         self.keybinding_state
             .set_edge_int_possible(edge_int_possible);
         let asm_step_on = self.machine.step_mode() == StepMode::Assembly;
@@ -358,15 +382,25 @@ impl Tui {
         let autorun_on = self.machine.auto_run_mode;
         self.keybinding_state.set_autorun_on(autorun_on);
     }
+    /// Load the program at `path`: a `.2i` file is a microprogram for the
+    /// Minirechner 2i, anything else assembly for the 2a. The board switches
+    /// to the design the program needs.
     pub fn load_program<P: Into<PathBuf>>(&mut self, path: P) -> Result<(), Error> {
         let path = path.into();
+        if Architecture::of_file(&path) == Architecture::Mr2i {
+            let program = helpers::read_mr2i_file(&path)?;
+            self.program_display_state = ProgramDisplayState::from_microprogram(&program);
+            self.machine.load_microprogram(path, program);
+            self.program = Some(LoadedProgram::Mr2i);
+            return Ok(());
+        }
         let bytecode = compile_program(&path, self.strict)?;
         self.notification_state.current = assembler_warnings_notification(&bytecode);
         // Update the program display state
         self.program_display_state = ProgramDisplayState::from_bytecode(&bytecode);
         // Load the program into the machine
         self.machine.load_program(path, bytecode.clone());
-        self.bytecode = Some(bytecode);
+        self.program = Some(LoadedProgram::Mr2a(bytecode));
         Ok(())
     }
     /// Write the loaded program onto a real Minirechner and start it there.
@@ -378,8 +412,12 @@ impl Tui {
     fn flash(&self, port: Option<&str>) -> String {
         use crate::minirechner::{open_board, Upload};
 
-        let program = match &self.bytecode {
-            Some(program) => program,
+        let program = match &self.program {
+            Some(LoadedProgram::Mr2a(program)) => program,
+            Some(LoadedProgram::Mr2i) => {
+                return "Flashing a 2i microprogram onto the board is not supported yet."
+                    .to_string()
+            }
             None => return "Nothing to flash:\n\nLoad a program first.".to_string(),
         };
         let upload = Upload {
