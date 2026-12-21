@@ -527,38 +527,56 @@ fn org_gaps_and_reserved_bytes_are_not_written() {
     );
 }
 
+/// The words of `mcontrol-ipg-*-2a.log`'s program sheet.
+const SPARSE_MICROPROGRAM: &str = "\
+    0: 0b0011001110000000000000011000\n\
+    1: 0b0011001110010000000010111000\n\
+    2: 0b0000001000001001000010100100\n\
+    16: 0b0000100010001011111010101000\n\
+    17: 0b0000100101101010100000011000\n\
+    510: 0b1010101011010100101101011001\n";
+
+/// Connect to the simulated 2a of `log` and perform `upload`: the same bytes
+/// as mcontrol must go out, given the same replies.
+fn replay_2a(log: &str, upload: Upload) {
+    let (sent, replies) = recorded(log);
+    let mut board = Minirechner::connect(Mock::replying(&[replies])).unwrap();
+    assert_eq!(board.info().design_type, 0x0202);
+    upload.perform(&mut board).unwrap();
+    let mock = board.into_transport();
+    assert!(mock.replies.is_empty(), "not everything was read");
+    assert_eq!(hex(&mock.written), hex(&sent));
+}
+
 #[test]
-fn upload_matches_mcontrol_ipg_write() {
-    let microprogram: Microprogram = "\
-        0: 0b0011001110000000000000011000\n\
-        1: 0b0011001110010000000010111000\n\
-        2: 0b0000001000001001000010100100\n\
-        16: 0b0000100010001011111010101000\n\
-        17: 0b0000100101101010100000011000\n\
-        510: 0b1010101011010100101101011001\n"
-        .parse()
-        .unwrap();
-    let mut board = Minirechner::assume(Mock::replying(&vec![ok(); 7]), BoardInfo::assumed());
-    Upload {
-        program: None,
-        microprogram: Some(&microprogram),
-        mr2i: None,
-        run: false,
-    }
-    .perform(&mut board)
-    .unwrap();
-    // What mcontrol 0.7.4.1 sent for `ipg -nofill write` of the same words,
-    // given as an IPG-CSV file (areas of 16 words), after `init`.
-    let mcontrol = bytes(
-        "CC C0 00 07 6C
-         CD 72 32 8E 00 00 00 0D 00
-         CB 10 04 03 00 00 1D 18 00 38 03 B8 00 39 03 A4 90 20 00 A8 02
-         CD 72 32 8E 10 00 00 1D 00
-         CB 10 04 02 00 00 1E A8 BE 88 00 18 A8 96 00 51 03
-         CD 72 32 8E FE 01 00 0C 01
-         CB 10 04 01 00 00 1F 59 4B AD 0A 68 01",
+fn connect_and_upload_match_mcontrol_init_and_ipg_nofill_write() {
+    let microprogram: Microprogram = SPARSE_MICROPROGRAM.parse().unwrap();
+    replay_2a(
+        include_str!("mcontrol-ipg-write-2a.log"),
+        Upload {
+            microprogram: Some(&microprogram),
+            ..Upload::default()
+        },
     );
-    assert_eq!(board.into_transport().written, mcontrol);
+}
+
+#[test]
+fn connect_and_upload_match_mcontrol_init_ipg_nofill_write_and_asm_run() {
+    let microprogram: Microprogram = SPARSE_MICROPROGRAM.parse().unwrap();
+    // programs/09-jr.asm
+    let program = compile_source(
+        "#! mrasm\n\n    CLR R0\nLOOP:\n    INC R0\n    ST (0xFF), R0\n    JR LOOP\n",
+    )
+    .unwrap();
+    replay_2a(
+        include_str!("mcontrol-ipg-asm-run-2a.log"),
+        Upload {
+            program: Some(&program),
+            microprogram: Some(&microprogram),
+            run: true,
+            ..Upload::default()
+        },
+    );
 }
 
 #[test]

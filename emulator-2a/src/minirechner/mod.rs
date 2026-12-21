@@ -20,12 +20,14 @@
 //!    and check that it is a Minirechner firmware with a Minirechner design
 //!    loaded. On a 2a, read the instruction set version from the last word
 //!    of the microprogram, like `mc_mr2-064de.ini`.
-//! 2. Microprogram, if given (`ipg -nofill write`): stop and reset the CPU,
-//!    write the given words into the FPGA RAM.
+//! 2. Microprogram, if given (`ipg -nofill write`): read and clear the
+//!    status, stop and reset the CPU, write the given words into the FPGA
+//!    RAM.
 //! 3. Program, if given (`asm write`): program the error controller with
 //!    `*STACKSIZE` and `*PROGRAMSIZE` (designs from 1.3.7.0 on), stop and
 //!    reset the CPU, clear the board RAM, write the program bytes.
-//! 4. Start the CPU, if requested (`asm run`).
+//! 4. Start the CPU, if requested (`asm run`, or `ipg -nofill run` without
+//!    a program).
 //!
 //! A Minirechner 2i microprogram (`.2i`) goes through mcontrol's `MRIPG.MCC`
 //! instead, which is the same for both designs: read and clear the status,
@@ -38,10 +40,15 @@
 //! byte the same. Only an empty program differs: mcontrol resets the CPU
 //! before it notices, here nothing is sent.
 //!
-//! Like mcontrol, the board status is read before every step of 3 and 4.
+//! Like mcontrol, the board status is read before every memory command of 2
+//! to 4.
 //!
 //! Compared against mcontrol 0.7.4.1 on a simulated board, everything sent
-//! for `init` followed by `asm write` or `asm run` is byte for byte the same.
+//! for `init` followed by `ipg -nofill write`, `ipg -nofill run`, `asm write`
+//! or `asm run`, or `ipg -nofill write` and then `asm write` or `asm run`, is
+//! byte for byte the same, also on a 1.3.6.1 design and on the 2tw (see
+//! `docs/minirechner/work/mcontrol-2a/`). The bytes of a program are the
+//! emulator's assembler's, which differs from MRASM in `.DW` (byte order).
 //! Not covered, because the simulated board has neither: mcontrol switches to
 //! a faster baud rate if the board offers one, and reads the operating hours
 //! if the board has timers. We stay at the power-on baud rate so that nothing
@@ -621,21 +628,13 @@ impl Upload<'_> {
         if let Some(runs) = &runs {
             board.check_program_fits(runs)?;
         }
+        // IPG starts the CPU itself only if no program follows.
+        let ipg_runs = self.run && self.program.is_none();
         if let Some(microprogram) = self.microprogram {
-            board.reset_cpu()?;
-            board.write_microprogram(microprogram)?;
+            ipg_write(board, microprogram, ipg_runs)?;
         }
         if let Some(microprogram) = &mr2i {
-            // `check -silent status` at the start of IPG, then the status
-            // before each memory command, as mcontrol reads it.
-            board.check_and_clear_status()?;
-            board.check_status()?;
-            board.reset_cpu()?;
-            board.check_status()?;
-            board.write_microprogram(microprogram)?;
-            if self.run {
-                board.check_status()?;
-            }
+            ipg_write(board, microprogram, ipg_runs)?;
         }
         if let (Some(program), Some(runs)) = (self.program, &runs) {
             board.check_and_clear_status()?;
@@ -666,6 +665,25 @@ impl Upload<'_> {
         }
         Ok(())
     }
+}
+
+/// Write `microprogram` like `MRIPG.MCC`: `check -silent status` at its
+/// start, then the status before each memory command, as mcontrol reads it.
+/// `run` reads the status once more, before the CPU is started.
+fn ipg_write<T: Transport>(
+    board: &mut Minirechner<T>,
+    microprogram: &Microprogram,
+    run: bool,
+) -> Result<(), LoadError> {
+    board.check_and_clear_status()?;
+    board.check_status()?;
+    board.reset_cpu()?;
+    board.check_status()?;
+    board.write_microprogram(microprogram)?;
+    if run {
+        board.check_status()?;
+    }
+    Ok(())
 }
 
 /// The words `ipg write` sends for a 2i `program`: every address of the
