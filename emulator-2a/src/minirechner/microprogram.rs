@@ -17,7 +17,7 @@
 //! instruction set version in the last word, which mcontrol reads on `INIT`.
 use thiserror::Error;
 
-use std::{collections::BTreeMap, str::FromStr};
+use std::{collections::BTreeMap, iter::FromIterator, str::FromStr};
 
 /// Addresses of the microprogram RAM of the Minirechner 2a.
 pub const ADDRESSES: usize = 512;
@@ -55,6 +55,16 @@ impl Microprogram {
             }
         }
         runs
+    }
+}
+
+impl FromIterator<(u16, u32)> for Microprogram {
+    /// Words by address. A later word replaces an earlier one at the same
+    /// address.
+    fn from_iter<I: IntoIterator<Item = (u16, u32)>>(words: I) -> Self {
+        Microprogram {
+            words: words.into_iter().collect(),
+        }
     }
 }
 

@@ -1,12 +1,15 @@
 //! Everything necessary to run the Terminal User Interface.
 use crossterm::{
-    event::{KeyCode, KeyEvent, KeyModifiers as Mod},
+    event::{
+        DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers as Mod,
+        MouseButton, MouseEvent,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use emulator_2a_lib::{
     compiler::{ByteCode, Translator},
-    machine::{Architecture, State, StepMode},
+    machine::{mr2i::Mr2iProgram, Architecture, State, StepMode},
 };
 use log::{trace, warn};
 use scopeguard::defer;
@@ -52,9 +55,8 @@ const DURATION_BETWEEN_FRAMES: Duration = Duration::from_micros(1_000_000 / FRAM
 enum LoadedProgram {
     /// An assembled program for the Minirechner 2a.
     Mr2a(ByteCode),
-    /// A microprogram for the Minirechner 2i. It is not kept, as long as
-    /// nothing but the machine needs it.
-    Mr2i,
+    /// A microprogram for the Minirechner 2i.
+    Mr2i(Mr2iProgram),
 }
 
 /// The Terminal User Interface (TUI)
@@ -96,9 +98,9 @@ impl Tui {
                 let program = helpers::read_mr2i_file(path)?;
                 let display = ProgramDisplayState::from_microprogram(&program);
                 (
-                    MachineState::new_with_microprogram(&args.init, path, program),
+                    MachineState::new_with_microprogram(&args.init, path, program.clone()),
                     display,
-                    Some(LoadedProgram::Mr2i),
+                    Some(LoadedProgram::Mr2i(program)),
                 )
             }
             Some(path) => {
@@ -390,8 +392,8 @@ impl Tui {
         if Architecture::of_file(&path) == Architecture::Mr2i {
             let program = helpers::read_mr2i_file(&path)?;
             self.program_display_state = ProgramDisplayState::from_microprogram(&program);
-            self.machine.load_microprogram(path, program);
-            self.program = Some(LoadedProgram::Mr2i);
+            self.machine.load_microprogram(path, program.clone());
+            self.program = Some(LoadedProgram::Mr2i(program));
             return Ok(());
         }
         let bytecode = compile_program(&path, self.strict)?;
@@ -412,24 +414,30 @@ impl Tui {
     fn flash(&self, port: Option<&str>) -> String {
         use crate::minirechner::{open_board, Upload};
 
-        let program = match &self.program {
-            Some(LoadedProgram::Mr2a(program)) => program,
-            Some(LoadedProgram::Mr2i) => {
-                return "Flashing a 2i microprogram onto the board is not supported yet."
-                    .to_string()
-            }
+        let (upload, what) = match &self.program {
+            Some(LoadedProgram::Mr2a(program)) => (
+                Upload {
+                    program: Some(program),
+                    run: true,
+                    ..Upload::default()
+                },
+                format!("{} program bytes", program.bytes().count()),
+            ),
+            Some(LoadedProgram::Mr2i(program)) => (
+                Upload {
+                    mr2i: Some(program),
+                    run: true,
+                    ..Upload::default()
+                },
+                format!("{} microprogram words", program.defined_words().count()),
+            ),
             None => return "Nothing to flash:\n\nLoad a program first.".to_string(),
-        };
-        let upload = Upload {
-            program: Some(program),
-            microprogram: None,
-            run: true,
         };
         let flashed = open_board(port).and_then(|(mut board, port)| {
             upload.perform(&mut board)?;
             Ok(format!(
-                "Flashed {} program bytes onto the board:\n\n{}\non {}\n\nThe CPU was started.",
-                program.bytes().count(),
+                "Flashed {} onto the board:\n\n{}\non {}\n\nThe CPU was started.",
+                what,
                 board.info(),
                 port
             ))

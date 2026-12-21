@@ -69,6 +69,10 @@ pub struct FlashArgs {
     ///
     /// The rest of the program RAM is cleared. *STACKSIZE and *PROGRAMSIZE
     /// program the error controller, as in mcontrol.
+    ///
+    /// A `.2i` file is a Minirechner 2i microprogram instead, which needs a
+    /// Minirechner 2i. All 32 words are written, the unused ones as infinite
+    /// loops, as mcontrol's `ipg write` does.
     #[arg(value_name = "PROGRAM", required_unless_present = "microprogram")]
     pub program: Option<PathBuf>,
     /// A microprogram to write into the microprogram RAM first.
@@ -89,7 +93,8 @@ pub struct FlashArgs {
     pub run: bool,
     /// Print the frames that would be sent, without opening the port.
     ///
-    /// Assumes a Minirechner 2a 1.3.7.0, since no board is asked.
+    /// Assumes a Minirechner 2a 1.3.7.0, or a 2i for a `.2i` file, since no
+    /// board is asked.
     #[arg(long)]
     pub dry_run: bool,
     /// Reject the program if the assembler has warnings.

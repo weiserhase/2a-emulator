@@ -1,4 +1,4 @@
-//! Load programs and microprograms onto a real Minirechner 2a.
+//! Load programs and microprograms onto a real Minirechner 2a or 2i.
 //!
 //! This replaces the `mcontrol` session
 //!
@@ -8,23 +8,35 @@
 //! > asm run program.asm
 //! ```
 //!
-//! with a single call. The board is reached through the USB serial port of
-//! its AVR controller. Only the commands that `mcontrol` itself sends for the
+//! on a Minirechner 2a, and `init` followed by `ipg run microprogram.csv` on
+//! a Minirechner 2i, with a single call. The board is reached through the
+//! USB serial port of its AVR controller. Only the commands that `mcontrol` itself sends for the
 //! above are used, and only those, see [`protocol::ALLOWED_COMMANDS`]. They
 //! all target volatile memory: a power cycle restores the board.
 //!
 //! Sequence, as in mcontrol's `INIT`, `MRIPG.MCC` and `MRASM.MCC`:
 //!
 //! 1. Bring the controller to its power-on baud rate, read what `INIT` reads
-//!    and check that it is a Minirechner firmware with a Minirechner 2a
-//!    design loaded. Read the instruction set version from the last word of
-//!    the microprogram, like `mc_mr2-064de.ini`.
+//!    and check that it is a Minirechner firmware with a Minirechner design
+//!    loaded. On a 2a, read the instruction set version from the last word
+//!    of the microprogram, like `mc_mr2-064de.ini`.
 //! 2. Microprogram, if given (`ipg -nofill write`): stop and reset the CPU,
 //!    write the given words into the FPGA RAM.
 //! 3. Program, if given (`asm write`): program the error controller with
 //!    `*STACKSIZE` and `*PROGRAMSIZE` (designs from 1.3.7.0 on), stop and
 //!    reset the CPU, clear the board RAM, write the program bytes.
 //! 4. Start the CPU, if requested (`asm run`).
+//!
+//! A Minirechner 2i microprogram (`.2i`) goes through mcontrol's `MRIPG.MCC`
+//! instead, which is the same for both designs: read and clear the status,
+//! stop and reset the CPU, write all 32 words from address 0, the unused ones
+//! as infinite loops (`ipg write`, whose default is `-LOOP`), and start the
+//! CPU (`ipg run`), reading the status before each of the last three. Like
+//! `MRIPG.MCC`, it refuses a board whose microprogram RAM does not have the
+//! 32 words of the program. Compared against mcontrol 0.7.4.1 on a simulated
+//! Minirechner 2i, `init` followed by `ipg write` or `ipg run` is byte for
+//! byte the same. Only an empty program differs: mcontrol resets the CPU
+//! before it notices, here nothing is sent.
 //!
 //! Like mcontrol, the board status is read before every step of 3 and 4.
 //!
@@ -36,6 +48,7 @@
 //! about the controller changes.
 use emulator_2a_lib::{
     compiler::ByteCode,
+    machine::mr2i::{Mr2iProgram, WORDS as MR2I_WORDS},
     parser::{Instruction, Line, Programsize, Stacksize},
 };
 use thiserror::Error;
@@ -61,8 +74,11 @@ const POWER_ON_BAUD_DELAY: Duration = Duration::from_millis(300);
 
 /// Firmware versions MRASM.MCC accepts.
 const FIRMWARE_VERSIONS: std::ops::RangeInclusive<u16> = 0x0640..=0x0649;
-/// Design versions MRASM.MCC accepts.
+/// Design versions MRASM.MCC accepts. MRIPG.MCC takes them from the
+/// program sheet instead; the 2i is held to the same range.
 const DESIGN_VERSIONS: std::ops::RangeInclusive<u16> = 0x1200..=0x1399;
+/// Design type of the Minirechner 2i.
+const DESIGN_MR2I: u16 = 0x0201;
 /// Design type of the Minirechner 2a.
 const DESIGN_MR2A: u16 = 0x0202;
 /// Design type of the Minirechner 2tw, which runs 2a programs.
@@ -121,8 +137,20 @@ pub enum LoadError {
     FpgaOff,
     #[error("The FPGA is not configured")]
     FpgaNotConfigured,
-    #[error("The FPGA runs design {_0:04X}, not a Minirechner 2a (0202 or 0203)")]
-    NotMinirechner2a(u16),
+    #[error("The FPGA runs design {_0:04X}, not a Minirechner (0201, 0202 or 0203)")]
+    NotMinirechner(u16),
+    #[error("{what} needs a {needed}, but the board is a {board}")]
+    WrongDesign {
+        what: &'static str,
+        needed: &'static str,
+        board: &'static str,
+    },
+    #[error(
+        "The microprogram has {program} words, but the design's microprogram RAM has {design}"
+    )]
+    MicroprogramLength { program: usize, design: usize },
+    #[error("The 2i microprogram has no words")]
+    EmptyMicroprogram,
     #[error("Design version {} is not supported (supported: {} to {})",
             version(*.0), version(*DESIGN_VERSIONS.start()), version(*DESIGN_VERSIONS.end()))]
     DesignVersion(u16),
@@ -236,6 +264,32 @@ impl BoardInfo {
             microprogram_version: Some(u32::from(INSTRUCTION_SET) << 8),
         }
     }
+    /// A Minirechner 2i 1.3.7.0, for dry runs: the 2a with its microprogram
+    /// RAM of 32 words, as the 2i's IDROM describes it.
+    pub fn assumed_mr2i() -> Self {
+        BoardInfo {
+            design_type: DESIGN_MR2I,
+            microprogram_ram: Some(Memory {
+                words: MR2I_WORDS,
+                word_bytes: 4,
+                writable: true,
+            }),
+            microprogram_version: None,
+            ..BoardInfo::assumed()
+        }
+    }
+    /// Whether the board runs the Minirechner 2i design.
+    pub fn is_mr2i(&self) -> bool {
+        self.design_type == DESIGN_MR2I
+    }
+    /// The name of the design.
+    pub fn design_name(&self) -> &'static str {
+        match self.design_type {
+            DESIGN_MR2I => "Minirechner 2i",
+            DESIGN_MR2TW => "Minirechner 2tw",
+            _ => "Minirechner 2a",
+        }
+    }
     /// The instruction set of the loaded microprogram, the way
     /// `mc_mr2-064de.ini` reads it: 3 if the microprogram does not say.
     pub fn instruction_set(&self) -> u8 {
@@ -262,21 +316,17 @@ impl BoardInfo {
 
 impl fmt::Display for BoardInfo {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let name = match self.design_type {
-            DESIGN_MR2TW => "Minirechner 2tw",
-            _ => "Minirechner 2a",
-        };
         write!(
             f,
             "{} {}, firmware {}",
-            name,
+            self.design_name(),
             version(self.design_version),
             version(self.firmware as u16)
         )
     }
 }
 
-/// A connected Minirechner 2a.
+/// A connected Minirechner.
 pub struct Minirechner<T> {
     controller: Controller<T>,
     info: BoardInfo,
@@ -532,9 +582,14 @@ impl<T: Transport> Minirechner<T> {
 }
 
 /// What to put onto the board.
+#[derive(Default)]
 pub struct Upload<'a> {
+    /// A Minirechner 2a program.
     pub program: Option<&'a ByteCode>,
+    /// Microprogram words, for either design.
     pub microprogram: Option<&'a Microprogram>,
+    /// A Minirechner 2i microprogram.
+    pub mr2i: Option<&'a Mr2iProgram>,
     /// Start the CPU afterwards.
     pub run: bool,
 }
@@ -543,8 +598,25 @@ impl Upload<'_> {
     /// Perform the upload on a connected board.
     ///
     /// Sends exactly what `ipg -nofill write` followed by `asm write` (or
-    /// `asm run`) sends in mcontrol.
+    /// `asm run`) sends in mcontrol. A 2i microprogram is sent like `ipg
+    /// write` (or `ipg run`) sends it.
     pub fn perform<T: Transport>(&self, board: &mut Minirechner<T>) -> Result<(), LoadError> {
+        let wrong_design = |what, needed| LoadError::WrongDesign {
+            what,
+            needed,
+            board: board.info().design_name(),
+        };
+        if self.program.is_some() && board.info().is_mr2i() {
+            // mcontrol only has an assembler for the 2a.
+            return Err(wrong_design("A Minirechner 2a program", "Minirechner 2a"));
+        }
+        if self.mr2i.is_some() && !board.info().is_mr2i() {
+            return Err(wrong_design("A 2i microprogram", "Minirechner 2i"));
+        }
+        let mr2i = match self.mr2i {
+            Some(program) => Some(mr2i_microprogram(program, board.info())?),
+            None => None,
+        };
         let runs = self.program.map(program_runs);
         if let Some(runs) = &runs {
             board.check_program_fits(runs)?;
@@ -552,6 +624,18 @@ impl Upload<'_> {
         if let Some(microprogram) = self.microprogram {
             board.reset_cpu()?;
             board.write_microprogram(microprogram)?;
+        }
+        if let Some(microprogram) = &mr2i {
+            // `check -silent status` at the start of IPG, then the status
+            // before each memory command, as mcontrol reads it.
+            board.check_and_clear_status()?;
+            board.check_status()?;
+            board.reset_cpu()?;
+            board.check_status()?;
+            board.write_microprogram(microprogram)?;
+            if self.run {
+                board.check_status()?;
+            }
         }
         if let (Some(program), Some(runs)) = (self.program, &runs) {
             board.check_and_clear_status()?;
@@ -582,6 +666,31 @@ impl Upload<'_> {
         }
         Ok(())
     }
+}
+
+/// The words `ipg write` sends for a 2i `program`: every address of the
+/// microprogram RAM, the unused ones as an infinite loop (`-LOOP`).
+///
+/// The bits of a word are the columns of the 2i program sheet from left to
+/// right, which is the order of the `.2i` format.
+fn mr2i_microprogram(program: &Mr2iProgram, info: &BoardInfo) -> Result<Microprogram, LoadError> {
+    let design = info.memory(MemoryKind::Microprogram)?.words;
+    if design != MR2I_WORDS {
+        return Err(LoadError::MicroprogramLength {
+            program: MR2I_WORDS,
+            design,
+        });
+    }
+    if program.defined_words().next().is_none() {
+        // mcontrol fails on the empty list file, after it reset the CPU.
+        return Err(LoadError::EmptyMicroprogram);
+    }
+    Ok(program
+        .words()
+        .iter()
+        .enumerate()
+        .map(|(address, word)| (address as u16, word.bits()))
+        .collect())
 }
 
 /// The bytes of `program` as runs of consecutive addresses, `(address,
@@ -824,7 +933,11 @@ fn read_board_info<T: Transport>(controller: &mut Controller<T>) -> Result<Board
     info.status_lengths = status_lengths;
 
     // The last word of the microprogram holds the instruction set version.
-    if let Some(ram) = info.microprogram_ram.filter(|ram| ram.words > 0) {
+    // Only the 2a has instruction sets, `INIT` does not ask a 2i.
+    if let Some(ram) = info
+        .microprogram_ram
+        .filter(|ram| ram.words > 0 && !info.is_mr2i())
+    {
         read_status(controller, &info.status_lengths, STATUS_FPGA, 0)?;
         let address = ((ram.words - 1) as u32).to_le_bytes();
         let word = controller.request(
@@ -879,8 +992,8 @@ fn parse_fpga_status(
     let design_version = u16::from(byte(16)?) | u16::from(byte(17)?) << 8;
     let type_byte = byte(19)?;
     let design_type = u16::from(type_byte & 0x7F) << 8 | u16::from(byte(18)?);
-    if design_type != DESIGN_MR2A && design_type != DESIGN_MR2TW {
-        return Err(LoadError::NotMinirechner2a(design_type));
+    if ![DESIGN_MR2I, DESIGN_MR2A, DESIGN_MR2TW].contains(&design_type) {
+        return Err(LoadError::NotMinirechner(design_type));
     }
     if !DESIGN_VERSIONS.contains(&design_version) {
         return Err(LoadError::DesignVersion(design_version));

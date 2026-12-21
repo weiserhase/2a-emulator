@@ -106,8 +106,15 @@
 //! program view the words with their mnemonics. CTRL+W steps one word at a
 //! time instead of one clock. The keys are named as in the 2i manual: CTRL+E
 //! is `continue` (`CONT`, which also sets `IFQ`), CTRL+L is `loop` (`CLOOP`).
-//! Each key press lasts for the next word. `run` and `flash` only support the
-//! 2a so far.
+//! Each key press lasts for the next word. `run` only supports the 2a so far.
+//!
+//! `flash` writes a microprogram onto a real Minirechner 2i the way mcontrol's
+//! `ipg run` does: all 32 words, the unused ones as infinite loops, then the
+//! CPU starts. Without `--run` it stays stopped and reset, like `ipg write`.
+//!
+//! ```console
+//! $ 2a-emulator flash --run answer.2i
+//! ```
 //!
 //! ### `interactive` mode
 //!
@@ -134,8 +141,9 @@
 //!   the syntax verified. It will then be compiled to byte code and loaded into the
 //!   main memory. A `.2i` file is a Minirechner 2i microprogram instead, which is
 //!   written into the microprogram RAM.
-//! - `flash` *`PORT`* will write the loaded program onto a real Minirechner 2a and
-//!   start it there. Without `PORT` the board is searched on the USB serial ports.
+//! - `flash` *`PORT`* will write the loaded program onto a real Minirechner and
+//!   start it there: a 2a program onto a Minirechner 2a, a 2i microprogram onto a
+//!   Minirechner 2i. Without `PORT` the board is searched on the USB serial ports.
 //! - `set` *`VAL`* will update an internal variable. Boolean variables can be changed
 //!   with `set BOOL_VAR`. Non-boolean variables need a more explicit syntax of
 //!   `set NON_BOOL_VAR = VALUE`.
@@ -406,17 +414,28 @@ fn run_verification(args: &VerifyArgs) -> Result<(), Error> {
 
 #[cfg(feature = "minirechner")]
 fn run_flash(args: &args::FlashArgs) -> Result<(), Error> {
+    use emulator_2a_lib::machine::{mr2i::WORDS, Architecture};
     use minirechner::{BoardInfo, DryRun, Microprogram, Minirechner, Upload};
 
+    let mr2i = match &args.program {
+        Some(path) if Architecture::of_file(path) == Architecture::Mr2i => {
+            if args.microprogram.is_some() {
+                return Err(Error::WrongArchitecture(
+                    "A 2i microprogram is flashed on its own, without --microprogram.".into(),
+                ));
+            }
+            Some(helpers::read_mr2i_file(path)?)
+        }
+        _ => None,
+    };
     let program = match &args.program {
-        Some(path) => {
-            helpers::reject_mr2i_file(path, "Flashing")?;
+        Some(path) if mr2i.is_none() => {
             let bytecode =
                 emulator_2a_lib::compiler::Translator::compile(&helpers::read_asm_file(path)?);
             helpers::check_warnings(&bytecode.warnings, args.strict)?;
             Some(bytecode)
         }
-        None => None,
+        _ => None,
     };
     let microprogram = match &args.microprogram {
         Some(path) => Some(fs::read_to_string(path)?.parse::<Microprogram>()?),
@@ -425,10 +444,15 @@ fn run_flash(args: &args::FlashArgs) -> Result<(), Error> {
     let upload = Upload {
         program: program.as_ref(),
         microprogram: microprogram.as_ref(),
+        mr2i: mr2i.as_ref(),
         run: args.run,
     };
     if args.dry_run {
-        let info = BoardInfo::assumed();
+        let info = if mr2i.is_some() {
+            BoardInfo::assumed_mr2i()
+        } else {
+            BoardInfo::assumed()
+        };
         println!("Dry run, assuming {}", info);
         upload.perform(&mut Minirechner::assume(DryRun::default(), info))?;
         return Ok(());
@@ -438,6 +462,14 @@ fn run_flash(args: &args::FlashArgs) -> Result<(), Error> {
     upload.perform(&mut board)?;
     if let Some(microprogram) = &microprogram {
         println!("Wrote {} microprogram words", microprogram.words().len());
+    }
+    if let Some(mr2i) = &mr2i {
+        let words = mr2i.defined_words().count();
+        println!(
+            "Wrote {} microprogram words, the other {} loop",
+            words,
+            WORDS - words
+        );
     }
     if let Some(program) = &program {
         println!("Wrote {} program bytes", program.bytes().count());

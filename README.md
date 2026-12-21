@@ -108,8 +108,15 @@ block shows `R0` to `R7`, the flags and the interrupt flip-flop `IFQ`, the
 program view the words with their mnemonics. CTRL+W steps one word at a
 time instead of one clock. The keys are named as in the 2i manual: CTRL+E
 is `continue` (`CONT`, which also sets `IFQ`), CTRL+L is `loop` (`CLOOP`).
-Each key press lasts for the next word. `run` and `flash` only support the
-2a so far.
+Each key press lasts for the next word. `run` only supports the 2a so far.
+
+`flash` writes a microprogram onto a real Minirechner 2i the way mcontrol's
+`ipg run` does: all 32 words, the unused ones as infinite loops, then the
+CPU starts. Without `--run` it stays stopped and reset, like `ipg write`.
+
+```console
+$ 2a-emulator flash --run answer.2i
+```
 
 #### `interactive` mode
 
@@ -136,8 +143,9 @@ here is a list of commands that the input field will understand:
   the syntax verified. It will then be compiled to byte code and loaded into the
   main memory. A `.2i` file is a Minirechner 2i microprogram instead, which is
   written into the microprogram RAM.
-- `flash` *`PORT`* will write the loaded program onto a real Minirechner 2a and
-  start it there. Without `PORT` the board is searched on the USB serial ports.
+- `flash` *`PORT`* will write the loaded program onto a real Minirechner and
+  start it there: a 2a program onto a Minirechner 2a, a 2i microprogram onto a
+  Minirechner 2i. Without `PORT` the board is searched on the USB serial ports.
 - `set` *`VAL`* will update an internal variable. Boolean variables can be changed
   with `set BOOL_VAR`. Non-boolean variables need a more explicit syntax of
   `set NON_BOOL_VAR = VALUE`.

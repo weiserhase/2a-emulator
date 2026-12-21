@@ -1,5 +1,6 @@
 use super::{protocol::*, *};
 use crate::helpers::compile_source;
+use emulator_2a_lib::machine::mr2i::Mr2iProgram;
 
 use std::collections::VecDeque;
 
@@ -183,12 +184,195 @@ fn connect_reads_the_board() {
 fn connect_rejects_other_designs() {
     let mut replies = board_replies();
     let fpga = &mut replies[FPGA_REPLY];
-    fpga[18] = 0x01; // Minirechner 2i
+    fpga[18] = 0x04; // no Minirechner
     *fpga = with_checksum2(fpga[..64].to_vec());
     assert!(matches!(
         Minirechner::connect(Mock::replying(&replies)),
-        Err(LoadError::NotMinirechner2a(0x0201))
+        Err(LoadError::NotMinirechner(0x0204))
     ));
+}
+
+/// Replies of a Minirechner 2i 1.3.7.0 with firmware 0.6.4.0: the 2a's,
+/// with the 2i's design code and microprogram RAM, and without the
+/// instruction set version, which `INIT` does not read on a 2i.
+fn mr2i_board_replies() -> Vec<Vec<u8>> {
+    let mut replies = board_replies();
+    replies.truncate(FPGA_REPLY + 1);
+    let fpga = &mut replies[FPGA_REPLY];
+    fpga[18] = 0x01; // design code: Minirechner 2i
+    fpga[32] = 0x65; // FPGA RAM: 32 bit, 32 words, as in the 2i's IDROM
+    *fpga = with_checksum2(fpga[..64].to_vec());
+    replies
+}
+
+#[test]
+fn connect_reads_a_2i_board_without_asking_for_an_instruction_set() {
+    let board = Minirechner::connect(Mock::replying(&mr2i_board_replies())).unwrap();
+    let info = board.info();
+    assert!(info.is_mr2i());
+    assert!(!info.has_memsize_limits());
+    assert_eq!(
+        info.microprogram_ram,
+        Some(Memory {
+            words: 32,
+            word_bytes: 4,
+            writable: true
+        })
+    );
+    assert_eq!(info.microprogram_version, None);
+    assert_eq!(info.to_string(), "Minirechner 2i 1.3.7.0, firmware 0.6.4.0");
+    let mock = board.into_transport();
+    assert!(mock.replies.is_empty(), "not everything was read");
+    // The status (only the FPGA one on this board) is the last thing asked,
+    // no microprogram word is dumped.
+    let status = Frame::short(&[0xA7, 0x40, 0x00, 0x00, 0x00]);
+    assert!(mock.written.ends_with(status.as_bytes()));
+    assert!(!hex(&mock.written).contains("CE B0"));
+}
+
+fn mr2i_program(source: &str) -> Mr2iProgram {
+    source.parse().unwrap()
+}
+
+/// `answer.2i` from the 2i-emulator: (FE) = 42, in words 0 to 6.
+const ANSWER: &str = "\
+    00000: 00 00001 | 00 | 000 0101 01 | 01 1100 | 0
+    00001: 11 00010 | 00 | 000 0000 01 | 00 0100 | 0
+    00010: 00 00001 | 00 | 000 0000 01 | 00 0101 | 0
+    00011: 00 00100 | 00 | 000 0000 01 | 00 1000 | 0
+    00100: 00 00101 | 00 | 000 0000 01 | 00 1000 | 0
+    00101: 00 00110 | 00 | 001 1110 01 | 01 1100 | 0
+    00110: 00 00000 | 11 | 001 0000 00 | 00 1100 | 0
+";
+
+/// The bytes of a recorded mcontrol session: what mcontrol sent (`-> `) and
+/// what the simulated board replied (`<- `).
+fn recorded(log: &str) -> (Vec<u8>, Vec<u8>) {
+    let direction = |prefix: &str| -> Vec<u8> {
+        log.lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .flat_map(bytes)
+            .collect()
+    };
+    (direction("-> "), direction("<- "))
+}
+
+/// Connect to the simulated board of `log` and upload `program`: the same
+/// bytes as mcontrol must go out, given the same replies.
+fn replay_2i(log: &str, program: &Mr2iProgram, run: bool) {
+    let (sent, replies) = recorded(log);
+    let mut board = Minirechner::connect(Mock::replying(&[replies])).unwrap();
+    assert!(board.info().is_mr2i());
+    assert_eq!(board.info().buffer_len, 36);
+    Upload {
+        mr2i: Some(program),
+        run,
+        ..Upload::default()
+    }
+    .perform(&mut board)
+    .unwrap();
+    let mock = board.into_transport();
+    assert!(mock.replies.is_empty(), "not everything was read");
+    assert_eq!(hex(&mock.written), hex(&sent));
+}
+
+#[test]
+fn connect_and_upload_match_mcontrol_init_and_ipg_run_on_a_2i() {
+    replay_2i(
+        include_str!("mcontrol-ipg-run-2i.log"),
+        &mr2i_program(ANSWER),
+        true,
+    );
+}
+
+/// `lt-eq.2i` from the course: an unused word inside, loops after word 15.
+const LT_EQ: &str = "\
+    00000: 00 00001   0 0   111 1100 0 1   0 1 1100   0
+    00001: 00 00010   0 0   110 1101 0 1   0 1 1100   0
+    00010: 00 00011   0 0   101 1110 0 1   0 1 1100   0
+    00011: 00 00100   0 0   100 1111 0 1   0 1 1100   0
+    00100: 00 00101   0 1   111 0000 1 1   1 0 0001   0
+    00101: 00 00110   0 1   110 0001 1 1   1 0 0001   0
+    00110: 00 00111   0 0   001 0001 0 1   0 0 0010   0
+    00111: 10 01001   0 0   000 0001 0 0   0 0 0101   1
+    01000: 00 01010   1 1   100 0000 0 0   0 1 1100   0
+    01001: 00 01010   1 1   100 1111 0 0   0 1 1100   0
+    01010: 01 01101   0 0   000 0000 0 0   0 0 0000   0
+    01011:
+    01100: 00 01100   1 1   101 0001 0 0   0 1 1100   0
+    01101: 00 01110   0 0   011 0001 0 1   0 1 1100   0
+    01110: 00 01111   0 0   011 0000 0 1   0 0 1001   0
+    01111: 00 01111   1 1   101 0011 0 0   0 0 1100   0
+";
+
+#[test]
+fn connect_and_upload_match_mcontrol_init_and_ipg_write_on_a_2i() {
+    replay_2i(
+        include_str!("mcontrol-ipg-write-2i.log"),
+        &mr2i_program(LT_EQ),
+        false,
+    );
+}
+
+#[test]
+fn an_empty_2i_program_is_refused_before_anything_is_sent() {
+    let program = mr2i_program("# nothing yet\n");
+    let mut board = Minirechner::assume(Mock::healthy(), BoardInfo::assumed_mr2i());
+    let result = Upload {
+        mr2i: Some(&program),
+        run: true,
+        ..Upload::default()
+    }
+    .perform(&mut board);
+    assert!(matches!(result, Err(LoadError::EmptyMicroprogram)));
+    assert!(board.into_transport().written.is_empty());
+}
+
+#[test]
+fn each_design_only_takes_its_own_programs() {
+    let mr2i = mr2i_program(ANSWER);
+    let mr2a = compile_source("#! mrasm\nSTOP\n").unwrap();
+    let mut board = Minirechner::assume(Mock::healthy(), BoardInfo::assumed());
+    let upload = Upload {
+        mr2i: Some(&mr2i),
+        ..Upload::default()
+    };
+    assert_eq!(
+        upload.perform(&mut board).unwrap_err().to_string(),
+        "A 2i microprogram needs a Minirechner 2i, but the board is a Minirechner 2a"
+    );
+    let mut board = Minirechner::assume(Mock::healthy(), BoardInfo::assumed_mr2i());
+    let upload = Upload {
+        program: Some(&mr2a),
+        ..Upload::default()
+    };
+    assert_eq!(
+        upload.perform(&mut board).unwrap_err().to_string(),
+        "A Minirechner 2a program needs a Minirechner 2a, but the board is a Minirechner 2i"
+    );
+    // Nothing was sent.
+    assert!(board.into_transport().written.is_empty());
+}
+
+#[test]
+fn a_2i_program_needs_a_microprogram_ram_of_32_words() {
+    let program = mr2i_program(ANSWER);
+    let mut info = BoardInfo::assumed_mr2i();
+    info.microprogram_ram = BoardInfo::assumed().microprogram_ram;
+    let mut board = Minirechner::assume(Mock::healthy(), info);
+    let result = Upload {
+        mr2i: Some(&program),
+        ..Upload::default()
+    }
+    .perform(&mut board);
+    assert!(matches!(
+        result,
+        Err(LoadError::MicroprogramLength {
+            program: 32,
+            design: 512
+        })
+    ));
+    assert!(board.into_transport().written.is_empty());
 }
 
 #[test]
@@ -295,6 +479,7 @@ fn connect_and_upload_match_mcontrol_init_and_asm_run() {
     Upload {
         program: Some(&program),
         microprogram: None,
+        mr2i: None,
         run: true,
     }
     .perform(&mut board)
@@ -315,6 +500,7 @@ fn a_lost_design_stops_the_upload() {
     let result = Upload {
         program: Some(&program),
         microprogram: None,
+        mr2i: None,
         run: false,
     }
     .perform(&mut board);
@@ -356,6 +542,7 @@ fn upload_matches_mcontrol_ipg_write() {
     Upload {
         program: None,
         microprogram: Some(&microprogram),
+        mr2i: None,
         run: false,
     }
     .perform(&mut board)
@@ -396,6 +583,7 @@ fn old_designs_get_no_memory_limits() {
     Upload {
         program: Some(&program),
         microprogram: None,
+        mr2i: None,
         run: false,
     }
     .perform(&mut board)
